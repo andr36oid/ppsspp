@@ -413,7 +413,9 @@ static void DoFrameTiming(bool throttle, bool *skipFrame, float scaledTimestep, 
 	} else {
 		// Advance lastFrameTime by a constant amount each frame,
 		// but don't let it get too far behind as things can get very jumpy.
-		const double maxFallBehindFrames = 5.5;
+		// andr36oid: 1 instead of 5.5. Time lost in a heavy scene is not made up afterwards by
+		// skipping a run of frames or by running the game at 110-120 %; it is simply gone.
+		const double maxFallBehindFrames = 1.0;
 
 		nextFrameTime = std::max(lastFrameTime + scaledTimestep, time_now_d() - maxFallBehindFrames * scaledTimestep);
 	}
@@ -428,7 +430,9 @@ static void DoFrameTiming(bool throttle, bool *skipFrame, float scaledTimestep, 
 	if (g_Config.bAutoFrameSkip && !g_Config.bSkipBufferEffects) {
 		// autoframeskip
 		// Argh, we are falling behind! Let's skip a frame and see if we catch up.
-		if (curFrameTime > nextFrameTime && doFrameSkip) {
+		// Only once we are half a frame late, not at the first microsecond: a scene that is a little
+		// too heavy then loses one frame now and then instead of every other one.
+		if (curFrameTime > nextFrameTime + 0.5 * scaledTimestep && doFrameSkip) {
 			*skipFrame = true;
 		}
 	} else if (frameSkipNum >= 1) {

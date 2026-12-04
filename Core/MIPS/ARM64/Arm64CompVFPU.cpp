@@ -736,10 +736,13 @@ namespace MIPSComp {
 					break;
 				}
 				case 6:  // vsge
-					DISABLE;  // pending testing
-					break;
 				case 7:  // vslt
-					DISABLE;  // pending testing
+					// d[i] = (s[i] >= t[i]) or (s[i] < t[i]) ? 1.0f : 0.0f, and 0.0f when either is NaN.
+					// After FCMP, GE (N == V) and MI (N set) are both false for unordered operands.
+					MOVI2R(SCRATCH1, 0x3F800000);
+					fp.FCMP(fpr.V(sregs[i]), fpr.V(tregs[i]));
+					CSEL(SCRATCH1, SCRATCH1, WZR, ((op >> 23) & 7) == 6 ? CC_GE : CC_MI);
+					fp.FMOV(fpr.V(tempregs[i]), SCRATCH1);
 					break;
 				}
 				break;
@@ -769,6 +772,27 @@ namespace MIPSComp {
 		// Pre-processing: Eliminate silly no-op VMOVs, common in Wipeout Pure
 		if (((op >> 16) & 0x1f) == 0 && _VS == _VD && js.HasNoPrefix()) {
 			return;
+		}
+
+		// vsin/vcos/vnsin on a single element without prefixes: call the same helper the interpreter uses,
+		// straight from and to the register's memory slot, instead of leaving the block for the interpreter.
+		{
+			int subop = (op >> 16) & 0x1f;
+			if ((subop == 18 || subop == 19 || subop == 26) && GetVecSize(op) == V_Single && js.HasNoPrefix()) {
+				u8 sreg, dreg;
+				GetVectorRegs(&sreg, V_Single, _VS);
+				GetVectorRegs(&dreg, V_Single, _VD);
+				gpr.FlushBeforeCall();
+				fpr.FlushAll();
+				fp.LDR(32, INDEX_UNSIGNED, S0, CTXREG, fpr.GetMipsRegOffsetV(sreg));
+				RestoreRoundingMode();
+				QuickCallFunction(SCRATCH2_64, subop == 19 ? (void *)&vfpu_cos : (void *)&vfpu_sin);
+				ApplyRoundingMode();
+				if (subop == 26)
+					fp.FNEG(S0, S0);
+				fp.STR(32, INDEX_UNSIGNED, S0, CTXREG, fpr.GetMipsRegOffsetV(dreg));
+				return;
+			}
 		}
 
 		// Catch the disabled operations immediately so we don't map registers unnecessarily later.
