@@ -180,7 +180,7 @@ static std::string GetExplanationString(MemStickScreen::Choice choice) {
 			str += "\n";
 		} else {
 			str += bullet;
-			str += iz->T("USBAccessThrough", "USB access through Android/data/org.ppsspp.ppsspp/files");
+			str += iz->T("USBAccessThrough", "USB access through Android/data/org.ppsspp.ppsspp.v2/files");
 			str += "\n";
 		}
 #endif

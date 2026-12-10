@@ -118,7 +118,8 @@ android {
 	}
 
 	defaultConfig {
-		applicationId = "org.ppsspp.ppsspp"
+		// andr36oid: our 2.0 build installs beside the 1.x one (org.ppsspp.ppsspp).
+		applicationId = "org.ppsspp.ppsspp.v2"
 		// Access the git version info via the extension
 		if (gitVersionName != "unknown") {
 			println("INFO: Overriding Android Version Name, Code: $gitVersionName $gitVersionCode")
@@ -193,7 +194,7 @@ android {
 	productFlavors {
 		create("normal") {
 			isDefault = true
-			applicationId = "org.ppsspp.ppsspp"
+			applicationId = "org.ppsspp.ppsspp.v2"  // andr36oid, see defaultConfig.
 			dimension = "variant"
 			externalNativeBuild {
 				cmake {
