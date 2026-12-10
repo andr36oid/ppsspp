@@ -310,6 +310,42 @@ void VertexDecoder::ComputeSkinMatrix(const float weights[8]) const {
 #endif
 }
 
+void VertexDecoder::Step_WeightsU8(const VertexDecoder *dec, const u8 *ptr, u8 *decoded) {
+	u8 *wt = (u8 *)(decoded + dec->decFmt.w0off);
+	const u8 *wdata = (const u8*)(ptr);
+	int j;
+	const int nweights = dec->nweights;
+	for (j = 0; j < nweights; j++)
+		wt[j] = wdata[j];
+	while (j & 3)   // Zero additional weights rounding up to 4.
+		wt[j++] = 0;
+}
+
+void VertexDecoder::Step_WeightsU16(const VertexDecoder *dec, const u8 *ptr, u8 *decoded) {
+	u16 *wt = (u16 *)(decoded + dec->decFmt.w0off);
+	const u16_le *wdata = (const u16_le *)(ptr);
+	int j;
+	const int nweights = dec->nweights;
+	for (j = 0; j < nweights; j++)
+		wt[j] = wdata[j];
+	while (j & 3)   // Zero additional weights rounding up to 4.
+		wt[j++] = 0;
+}
+
+// Float weights should be uncommon, we can live with having to multiply these by 2.0
+// to avoid special checks in the vertex shader generator.
+// (PSP uses 0.0-2.0 fixed point numbers for weights)
+void VertexDecoder::Step_WeightsFloat(const VertexDecoder *dec, const u8 *ptr, u8 *decoded) {
+	float *wt = (float *)(decoded + dec->decFmt.w0off);
+	const float_le *wdata = (const float_le *)(ptr);
+	int j;
+	for (j = 0; j < dec->nweights; j++) {
+		wt[j] = wdata[j];
+	}
+	while (j & 3)   // Zero additional weights rounding up to 4.
+		wt[j++] = 0.0f;
+}
+
 void VertexDecoder::Step_WeightsU8Skin(const VertexDecoder *dec, const u8 *ptr, u8 *decoded) {
 	const u8 *wdata = (const u8*)(ptr);
 	float weights[8];
@@ -1040,6 +1076,13 @@ void VertexDecoder::Step_PosFloatMorphSkin(const VertexDecoder *dec, const u8 *p
 // TODO: Morph weights correctly! This is missing. Not sure if any game actually
 // use this functionality at all.
 
+static const StepFunction wtstep[4] = {
+	0,
+	&VertexDecoder::Step_WeightsU8,
+	&VertexDecoder::Step_WeightsU16,
+	&VertexDecoder::Step_WeightsFloat,
+};
+
 static const StepFunction wtstep_skin[4] = {
 	0,
 	&VertexDecoder::Step_WeightsU8Skin,
@@ -1247,8 +1290,34 @@ void VertexDecoder::SetVertexType(u32 fmt, const VertexDecoderOptions &options, 
 
 		// No visible output, computes a matrix that is passed through the skinMatrix variable
 		// to the "nrm" and "pos" steps.
-		if (skinInDecode)
+		if (skinInDecode) {
 			steps_[numSteps_++] = wtstep_skin[weighttype];
+		} else if (skinInShader) {
+			// andr36oid hardware skinning: the weights go to the vertex shader in the game's format, padded to 4
+			// or 8. First in the decoded vertex, as DecVtxFormat::InitializeFromID has them.
+			steps_[numSteps_++] = wtstep[weighttype];
+			int fmtBase = DEC_FLOAT_1;
+			if (weighttype == GE_VTYPE_WEIGHT_8BIT >> GE_VTYPE_WEIGHT_SHIFT) {
+				fmtBase = DEC_U8_1;
+			} else if (weighttype == GE_VTYPE_WEIGHT_16BIT >> GE_VTYPE_WEIGHT_SHIFT) {
+				fmtBase = DEC_U16_1;
+			}
+
+			const int numWeights = TranslateNumBones(nweights);
+			_dbg_assert_(decOff == 0);
+			if (numWeights <= 4) {
+				decFmt.w0off = decOff;
+				decFmt.w0fmt = fmtBase + numWeights - 1;
+				decOff += DecFmtSize(decFmt.w0fmt);
+			} else {
+				decFmt.w0off = decOff;
+				decFmt.w0fmt = fmtBase + 3;
+				decOff += DecFmtSize(decFmt.w0fmt);
+				decFmt.w1off = decOff;
+				decFmt.w1fmt = fmtBase + numWeights - 5;
+				decOff += DecFmtSize(decFmt.w1fmt);
+			}
+		}
 	}
 
 	if (tc) {
@@ -1706,6 +1775,10 @@ struct StepFunctionNameEntry {
 };
 
 static const StepFunctionNameEntry stepFunctionNames[] = {
+	{VertexDecoder::Step_WeightsU8, "WeightsU8"},
+	{VertexDecoder::Step_WeightsU16, "WeightsU16"},
+	{VertexDecoder::Step_WeightsFloat, "WeightsFloat"},
+
 	{VertexDecoder::Step_WeightsU8Skin, "WeightsU8Skin"},
 	{VertexDecoder::Step_WeightsU16Skin, "WeightsU16Skin"},
 	{VertexDecoder::Step_WeightsFloatSkin, "WeightsFloatSkin"},

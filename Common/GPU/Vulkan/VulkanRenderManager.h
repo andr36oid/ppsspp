@@ -100,7 +100,7 @@ public:
 	std::string fragmentShaderSource;
 
 	VkPrimitiveTopology topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
-	VkVertexInputAttributeDescription attrs[8]{};
+	VkVertexInputAttributeDescription attrs[10]{};  // andr36oid: room for the two bone weight attributes too.
 	// The second is only used by pipelines with two vertex streams.
 	VkVertexInputBindingDescription ibd[2]{};
 	VkPipelineVertexInputStateCreateInfo vis{ VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO };

@@ -292,9 +292,10 @@ void DrawEngineVulkan::Flush() {
 		int vertexCount;
 		int maxIndex;
 		bool useElements;
-		if (cpuClip.active || (lastVType_ & GE_VTYPE_WEIGHT_MASK)) {
+		if (cpuClip.active || ((lastVType_ & GE_VTYPE_WEIGHT_MASK) && !dec_->skinInShader)) {
 			// If skinning, or clipping on the CPU, we're predecoding into "decoded". So make sure we're done, then
-			// push that content.
+			// push that content. Skinning in the vertex shader (andr36oid) decodes straight into the push buffer,
+			// like unskinned draws: nothing was decoded at submit time.
 			if (cpuClip.active) {
 				DecodeClipCull(&cpuClip, &prim, &vertexCount, &maxIndex, &useElements);
 			} else {
