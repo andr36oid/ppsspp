@@ -1,0 +1,44 @@
+def mode = System.getenv('A36_MODE') ?: 'baseline'
+assert mode in ['baseline', 'a35']
+def work = new File('/srv/ppsspp-a35')
+def tuned = mode != 'baseline'
+def appId = mode == 'baseline' ? 'org.ppsspp.ppsspp.base' : 'org.ppsspp.ppsspp.a35'
+def appLabel = mode == 'baseline' ? 'PPSSPP base' : 'PPSSPP A35'
+gradle.beforeProject { p ->
+    p.layout.buildDirectory.set(new File(work, 'build/' + mode + '/' + (p.path == ':' ? 'root' : p.name)))
+    p.plugins.withId('com.android.application') {
+        p.extensions.getByName('androidComponents').finalizeDsl { a ->
+            a.ndkVersion = tuned ? '28.2.13676358' : '21.4.7075529'
+            a.ndkPath = tuned ? '/opt/android-sdk/ndk/28.2.13676358' : '/srv/ppsspp-a35/toolchains/android-ndk-r21e'
+            if (tuned) a.experimentalProperties['android.ndk.suppressMinSdkVersionError'] = 21
+            a.externalNativeBuild.cmake.version = '3.22.1'
+            a.externalNativeBuild.cmake.buildStagingDirectory = new File(work, 'native/' + mode)
+            a.defaultConfig.versionName = '1.19.3'
+            a.defaultConfig.versionCode = 119030000
+            a.defaultConfig.applicationId = appId
+            a.defaultConfig.ndk.abiFilters.clear()
+            a.defaultConfig.ndk.abiFilters.add('arm64-v8a')
+            a.productFlavors.getByName('normal').applicationId = appId
+            a.productFlavors.getByName('normal').ndk.abiFilters.clear()
+            a.productFlavors.getByName('normal').ndk.abiFilters.add('arm64-v8a')
+            a.sourceSets.getByName('normal').manifest.srcFile(new File(work, 'build-support/' + mode + '-manifest.xml'))
+            def sign = a.signingConfigs.maybeCreate('a36Throwaway')
+            sign.storeFile = new File(work, 'build-support/debug.keystore')
+            sign.storePassword = 'android'
+            sign.keyAlias = 'androiddebugkey'
+            sign.keyPassword = 'android'
+            a.defaultConfig.signingConfig = sign
+            a.buildTypes.getByName('release').signingConfig = sign
+            a.defaultConfig.externalNativeBuild.cmake.arguments.addAll([
+                '-DCMAKE_EXPORT_COMPILE_COMMANDS=ON',
+                '-DCMAKE_JOB_POOLS=a36_compile=8;a36_link=1',
+                '-DCMAKE_JOB_POOL_COMPILE=a36_compile',
+                '-DCMAKE_JOB_POOL_LINK=a36_link',
+                '-DUSE_CCACHE=OFF'
+            ])
+            if (tuned) {
+                a.defaultConfig.externalNativeBuild.cmake.arguments.add('-DCMAKE_PROJECT_PPSSPP_INCLUDE=' + new File(work, 'build-support/tune.cmake').absolutePath)
+            }
+        }
+    }
+}

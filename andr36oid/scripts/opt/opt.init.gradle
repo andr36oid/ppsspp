@@ -1,0 +1,59 @@
+def mode = System.getenv('A36_MODE') ?: 'pgo-instr'
+assert mode in ['pgo-instr', 'pgo-use']
+def work = new File('/srv/ppsspp-a35')
+def tuned = true
+def appId = mode == 'pgo-instr' ? 'org.ppsspp.ppsspp.pgo' : (System.getenv('A36_APPID') ?: 'org.ppsspp.ppsspp.opt')
+def appLabel = mode == 'pgo-instr' ? 'PPSSPP pgo' : 'PPSSPP A35 PGO'
+gradle.beforeProject { p ->
+    p.layout.buildDirectory.set(new File(work, 'build/' + mode + (System.getenv('A36_TREE') ?: '') + '/' + (p.path == ':' ? 'root' : p.name)))
+    p.plugins.withId('com.android.application') {
+        p.extensions.getByName('androidComponents').finalizeDsl { a ->
+            a.ndkVersion = tuned ? '28.2.13676358' : '21.4.7075529'
+            a.ndkPath = tuned ? '/opt/android-sdk/ndk/28.2.13676358' : '/srv/ppsspp-a35/toolchains/android-ndk-r21e'
+            if (tuned) a.experimentalProperties['android.ndk.suppressMinSdkVersionError'] = 21
+            a.externalNativeBuild.cmake.version = '3.22.1'
+            a.externalNativeBuild.cmake.buildStagingDirectory = new File(work, 'native/' + mode + (System.getenv('A36_TREE') ?: ''))
+            a.defaultConfig.versionName = System.getenv('A36_VNAME') ?: '1.19.3'
+            a.defaultConfig.versionCode = System.getenv('A36_VCODE') ? System.getenv('A36_VCODE').toInteger() : (System.getenv('A36_SHIP') ? 119030100 : 119030000)
+            a.defaultConfig.applicationId = appId
+            a.defaultConfig.ndk.abiFilters.clear()
+            a.defaultConfig.ndk.abiFilters.add('arm64-v8a')
+            a.productFlavors.getByName('normal').applicationId = appId
+            a.productFlavors.getByName('normal').ndk.abiFilters.clear()
+            a.productFlavors.getByName('normal').ndk.abiFilters.add('arm64-v8a')
+            a.sourceSets.getByName('normal').manifest.srcFile(new File(work, (mode == 'pgo-use' ? 'opt-build-support/' + (System.getenv('A36_SHIP') ? 'ship' : 'opt') : 'pgo-build-support/' + mode) + '-manifest.xml'))
+            if (mode == 'pgo-instr') a.sourceSets.getByName('normal').java.srcDir(new File(work, 'pgo-build-support/java'))
+            def sign = a.signingConfigs.maybeCreate('a36Throwaway')
+            if (System.getenv('A36_SHIP')) {
+                // the build that goes into images: its own lasting key, kept outside the source trees
+                sign.storeFile = new File('/andr36oid/keys/ppsspp-andr36oid.jks')
+                sign.storePassword = new File('/andr36oid/keys/ppsspp-andr36oid.pass').text.trim()
+                sign.keyAlias = 'ppsspp'
+                sign.keyPassword = sign.storePassword
+            } else {
+                sign.storeFile = new File(work, 'build-support/debug.keystore')
+                sign.storePassword = 'android'
+                sign.keyAlias = 'androiddebugkey'
+                sign.keyPassword = 'android'
+            }
+            a.defaultConfig.signingConfig = sign
+            a.buildTypes.getByName('release').signingConfig = sign
+            a.defaultConfig.externalNativeBuild.cmake.arguments.addAll([
+                '-DCMAKE_EXPORT_COMPILE_COMMANDS=ON',
+                '-DCMAKE_JOB_POOLS=a36_compile=8;a36_link=1',
+                '-DCMAKE_JOB_POOL_COMPILE=a36_compile',
+                '-DCMAKE_JOB_POOL_LINK=a36_link',
+                '-DUSE_CCACHE=OFF'
+            ])
+            if (tuned) {
+                a.defaultConfig.externalNativeBuild.cmake.arguments.add('-DCMAKE_PROJECT_PPSSPP_INCLUDE=' + new File(work, 'pgo-build-support/pgo.cmake').absolutePath)
+                a.defaultConfig.externalNativeBuild.cmake.arguments.add('-DA36_PGO_MODE=' + (mode == 'pgo-instr' ? 'generate' : 'use'))
+                if (mode == 'pgo-use') {
+                    def profile = System.getenv('A36_PGO_DATA')
+                    if (!profile || !new File(profile).isFile()) throw new GradleException('A36_PGO_DATA must name the merged LLVM19 profile')
+                    a.defaultConfig.externalNativeBuild.cmake.arguments.add('-DA36_PGO_DATA=' + new File(profile).canonicalPath)
+                }
+            }
+        }
+    }
+}
