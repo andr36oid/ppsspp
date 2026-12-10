@@ -25,8 +25,13 @@
 #include <algorithm>
 #include <cstddef>
 
+#include <atomic>
+
 #include "Common/Math/CrossSIMD.h"
 #include "Common/Profiler/Profiler.h"
+#include "Common/Thread/ParallelLoop.h"
+#include "Common/Thread/ThreadManager.h"
+#include "Core/Config.h"
 #include "GPU/Common/SplineCommon.h"
 #include "GPU/Common/DrawEngineCommon.h"
 #include "GPU/Common/SoftwareTransformCommon.h"
@@ -1157,6 +1162,38 @@ static void TessellateBezierGE(OutputBuffers &output, const BezierSurface &surfa
 	}
 }
 
+// andr36oid threaded tessellation (bThreadedTessellation). Small surfaces stay on the calling thread: waking a
+// worker costs tens of microseconds on a Cortex-A35, about what a few hundred vertices take to evaluate.
+static constexpr int MIN_THREADED_TESS_VERTS = 1024;  // Whole surface, below this it's all done inline.
+static constexpr int MIN_TESS_VERTS_PER_TASK = 256;  // Each worker's share at least this.
+
+template<class Surface>
+static int VerticesPerPatch(const Surface &surface) {
+	return (surface.tess_u + 1) * (surface.tess_v + 1);
+}
+
+// Runs tessellatePatches over [0, numPatches): split over the compute threads when big enough, with the calling
+// thread taking the first share instead of just waiting. Returns when all are done.
+static void TessellatePatchRange(int numPatches, int vertsPerPatch, const std::function<void(int, int)> &tessellatePatches) {
+	const int totalVerts = numPatches * vertsPerPatch;
+	const int numThreads = g_threadManager.IsInitialized() ? g_threadManager.GetNumLooperThreads() : 1;
+	if (!g_Config.bThreadedTessellation || numPatches < 2 || numThreads < 2 || totalVerts < MIN_THREADED_TESS_VERTS) {
+		tessellatePatches(0, numPatches);
+		return;
+	}
+	const int minPatchesPerTask = std::max(1, MIN_TESS_VERTS_PER_TASK / std::max(1, vertsPerPatch));
+	const int numShares = std::min(numThreads, std::max(1, numPatches / minPatchesPerTask));
+	if (numShares < 2) {
+		tessellatePatches(0, numPatches);
+		return;
+	}
+	const int ownShare = numPatches / numShares;
+	// The rest goes to up to numShares - 1 workers. High priority: the emulator thread waits on it.
+	WaitableCounter *counter = ParallelRangeLoopWaitable(&g_threadManager, tessellatePatches, ownShare, numPatches, minPatchesPerTask, numShares - 1, TaskPriority::HIGH);
+	tessellatePatches(0, ownShare);
+	counter->WaitAndRelease();
+}
+
 // Each patch is evaluated one row of vertices (fixed v) at a time, four vertices along u at once,
 // one attribute component per register: first the four control point rows are folded into four
 // columns with the v weights, then those are weighted along u.
@@ -1197,12 +1234,18 @@ public:
 		const Vec4F32 defcolor = Vec4F32FromBits(Vec4S32::Splat((int)points.defcolor));
 		const Vec4F32 uScale = Vec4F32::Splat(output.uvScale.uScale), uOff = Vec4F32::Splat(output.uvScale.uOff);
 		const Vec4F32 vScale = Vec4F32::Splat(output.uvScale.vScale), vOff = Vec4F32::Splat(output.uvScale.vOff);
-		// Lanes that had an alpha below 255, among those that are stored.
-		Vec4S32 partialAlpha = Vec4S32::Zero();
+		// Whether any stored lane had an alpha below 255. The only thing patches share: each writes its own vertices
+		// (see GetIndex, splines leave the shared edge to the earlier patch), and the indices are built after.
+		std::atomic<bool> anyPartialAlpha{ false };
 
-		for (int patch_u = 0; patch_u < surface.num_patches_u; ++patch_u) {
-			const int start_u = surface.GetTessStart(patch_u);
-			for (int patch_v = 0; patch_v < surface.num_patches_v; ++patch_v) {
+		// Patches first to last, in u-major order like the GE.
+		auto tessellatePatches = [&](int first, int last) {
+			// Lanes that had an alpha below 255, among those that are stored.
+			Vec4S32 partialAlpha = Vec4S32::Zero();
+			for (int patchIndex = first; patchIndex < last; ++patchIndex) {
+				const int patch_u = patchIndex / surface.num_patches_v;
+				const int patch_v = patchIndex % surface.num_patches_v;
+				const int start_u = surface.GetTessStart(patch_u);
 				const int start_v = surface.GetTessStart(patch_v);
 
 				// The 4x4 control points of this patch.
@@ -1314,10 +1357,18 @@ public:
 					}
 				}
 			}
-		}
+			if constexpr (sampleCol) {
+				if (AnyCompareBitsSet(partialAlpha)) {
+					anyPartialAlpha.store(true, std::memory_order_relaxed);
+				}
+			}
+		};
+
+		const int numPatches = surface.num_patches_u * surface.num_patches_v;
+		TessellatePatchRange(numPatches, VerticesPerPatch(surface), tessellatePatches);
 
 		if constexpr (sampleCol) {
-			output.fullAlpha = !AnyCompareBitsSet(partialAlpha);
+			output.fullAlpha = !anyPartialAlpha.load(std::memory_order_relaxed);
 		} else {
 			output.fullAlpha = (points.defcolor >> 24) == 0xFF;
 		}

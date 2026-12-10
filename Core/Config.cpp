@@ -982,6 +982,8 @@ static constexpr ConfigSetting graphicsSettings[] = {
 		.Label(I18NCat::GRAPHICS, "Hardware Transform"),
 	ConfigSetting("HardwareSkinning", SETTING(g_Config, bHardwareSkinning), true, CfgFlag::PER_GAME | CfgFlag::REPORT)
 		.Label(I18NCat::GRAPHICS, "Hardware skinning"),
+	ConfigSetting("ThreadedTessellation", SETTING(g_Config, bThreadedTessellation), true, CfgFlag::PER_GAME | CfgFlag::REPORT)
+		.Label(I18NCat::GRAPHICS, "Threaded curved-surface tessellation"),
 	ConfigSetting("TextureFiltering", SETTING(g_Config, iTexFiltering), 1, CfgFlag::PER_GAME | CfgFlag::REPORT)
 		.Label(I18NCat::GRAPHICS, "Texture Filter").Choices(texFilteringNames, 1),
 	ConfigSetting("Smart2DTexFiltering", SETTING(g_Config, bSmart2DTexFiltering), false, CfgFlag::PER_GAME | CfgFlag::REPORT)

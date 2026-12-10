@@ -263,6 +263,7 @@ void BuildGraphicsSettings(SettingsPage *page) {
 	page->Setting(&g_Config.bHardwareSkinning).EnabledFunc([] {
 		return !g_Config.bSoftwareRendering && g_Config.iGPUBackend == (int)GPUBackend::VULKAN;
 	}).Hint({I18NCat::GRAPHICS, "HardwareSkinning Tip", "Animated 3D models are skinned on the GPU instead of the CPU. Vulkan only"});
+	page->Setting(&g_Config.bThreadedTessellation).Hint({I18NCat::GRAPHICS, "ThreadedTessellation Tip", "Large curved surfaces are computed on several CPU cores at once"});
 
 	DisplayLayoutConfig &config = g_Config.GetDisplayLayoutConfig(g_display.GetDeviceOrientation());
 

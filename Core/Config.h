@@ -340,6 +340,7 @@ public:
 	bool bHardwareTransform;
 	// andr36oid: skinning in the vertex shader (Vulkan only), and curved surfaces tessellated on worker threads.
 	bool bHardwareSkinning;
+	bool bThreadedTessellation;
 	bool bVendorBugChecksEnabled;
 
 	// Speedhacks (more will be moved here):
