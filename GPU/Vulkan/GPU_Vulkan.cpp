@@ -129,8 +129,8 @@ void GPU_Vulkan::LoadCache(const Path &filename) {
 		}
 	}
 	if (result) {
-		// WARNING: See comment in LoadPipelineCache if you are tempted to flip the second parameter to true.
-		result = pipelineManager_->LoadPipelineCache(f, false, shaderManagerVulkan_, draw_, drawEngine_.GetPipelineLayout(), msaaLevel_);
+		// andr36oid: the driver pipeline cache is on, behind our own checks (PipelineManagerVulkan.cpp).
+		result = pipelineManager_->LoadPipelineCache(f, true, shaderManagerVulkan_, draw_, drawEngine_.GetPipelineLayout(), msaaLevel_);
 	}
 	fclose(f);
 
@@ -168,7 +168,7 @@ void GPU_Vulkan::SaveCache(const Path &filename) {
 		return;
 	shaderManagerVulkan_->SaveCache(f, &drawEngine_);
 	// WARNING: See comment in LoadCache if you are tempted to flip the second parameter to true.
-	pipelineManager_->SavePipelineCache(f, false, shaderManagerVulkan_, draw_);
+	pipelineManager_->SavePipelineCache(f, true, shaderManagerVulkan_, draw_);
 	INFO_LOG(Log::G3D, "Saved Vulkan pipeline cache");
 	fclose(f);
 }

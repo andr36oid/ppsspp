@@ -492,7 +492,7 @@ enum class VulkanCacheDetectFlags {
 };
 
 #define CACHE_HEADER_MAGIC 0xff51f420 
-#define CACHE_VERSION 53
+#define CACHE_VERSION 54  // andr36oid: +1 for the driver pipeline cache block
 
 struct VulkanCacheHeader {
 	uint32_t magic;

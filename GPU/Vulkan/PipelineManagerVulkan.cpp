@@ -14,6 +14,21 @@
 #include "Common/GPU/thin3d.h"
 #include "Common/GPU/Vulkan/VulkanRenderManager.h"
 #include "Common/GPU/Vulkan/VulkanQueueRunner.h"
+#include "ext/xxhash.h"
+#include <algorithm>
+
+// andr36oid: our header in front of the driver's pipeline cache data in the shader cache file.
+static const uint32_t A36_RAW_CACHE_MAGIC = 0x50363341;  // "A36P"
+static const uint32_t A36_RAW_CACHE_MAX = 64 * 1024 * 1024;
+struct A36RawCacheHeader {
+	uint32_t magic;
+	uint32_t size;
+	uint64_t hash;
+	uint32_t vendorID;
+	uint32_t deviceID;
+	uint32_t driverVersion;
+	uint8_t uuid[VK_UUID_SIZE];
+};
 
 using namespace PPSSPP_VK;
 
@@ -642,20 +657,29 @@ void PipelineManagerVulkan::SavePipelineCache(FILE *file, bool saveRawPipelineCa
 	uint32_t size;
 
 	if (saveRawPipelineCache) {
-		// WARNING: See comment in LoadCache before using this path.
-		VkResult result = vkGetPipelineCacheData(vulkan_->GetDevice(), pipelineCache_, &dataSize, nullptr);
-		uint32_t size = (uint32_t)dataSize;
-		if (result != VK_SUCCESS) {
-			size = 0;
-			fwrite(&size, sizeof(size), 1, file);
-			return;
+		// andr36oid: the driver's own pipeline cache, so pipelines come back without compiling at the next
+		// start. Behind our header (size, XXH3 of the data, device and driver IDs) so a torn write or a
+		// different GPU or driver never reaches the driver (see LoadPipelineCache).
+		A36RawCacheHeader h{};
+		h.magic = A36_RAW_CACHE_MAGIC;
+		const VkPhysicalDeviceProperties &props = vulkan_->GetPhysicalDeviceProperties().properties;
+		h.vendorID = props.vendorID;
+		h.deviceID = props.deviceID;
+		h.driverVersion = props.driverVersion;
+		memcpy(h.uuid, props.pipelineCacheUUID, VK_UUID_SIZE);
+		std::unique_ptr<uint8_t[]> buffer;
+		if (pipelineCache_ && vkGetPipelineCacheData(vulkan_->GetDevice(), pipelineCache_, &dataSize, nullptr) == VK_SUCCESS &&
+				dataSize >= sizeof(VkPipelineCacheHeaderVersionOne) && dataSize <= A36_RAW_CACHE_MAX) {
+			buffer = std::make_unique<uint8_t[]>(dataSize);
+			if (vkGetPipelineCacheData(vulkan_->GetDevice(), pipelineCache_, &dataSize, buffer.get()) == VK_SUCCESS) {
+				h.size = (uint32_t)dataSize;
+				h.hash = XXH3_64bits(buffer.get(), dataSize);
+			}
 		}
-		auto buffer = std::make_unique<uint8_t[]>(dataSize);
-		vkGetPipelineCacheData(vulkan_->GetDevice(), pipelineCache_, &dataSize, buffer.get());
-		size = (uint32_t)dataSize;
-		fwrite(&size, sizeof(size), 1, file);
-		fwrite(buffer.get(), 1, size, file);
-		NOTICE_LOG(Log::G3D, "Saved Vulkan pipeline cache (%d bytes).", (int)size);
+		fwrite(&h, sizeof(h), 1, file);
+		if (h.size)
+			fwrite(buffer.get(), 1, h.size, file);
+		NOTICE_LOG(Log::G3D, "Saved Vulkan driver pipeline cache (%d bytes).", (int)h.size);
 	}
 
 	size_t seekPosOnFailure = ftell(file);
@@ -730,44 +754,53 @@ bool PipelineManagerVulkan::LoadPipelineCache(FILE *file, bool loadRawPipelineCa
 
 	uint32_t size = 0;
 	if (loadRawPipelineCache) {
-		NOTICE_LOG(Log::G3D, "WARNING: Using the badly tested raw pipeline cache path!!!!");
-		// WARNING: Do not use this path until after reading and implementing https://zeux.io/2019/07/17/serializing-pipeline-cache/ !
-		bool success = fread(&size, sizeof(size), 1, file) == 1;
-		if (!size || !success) {
-			WARN_LOG(Log::G3D, "Zero-sized Vulkan pipeline cache.");
-			return true;
-		}
-		auto buffer = std::make_unique<uint8_t[]>(size);
-		success = fread(buffer.get(), 1, size, file) == size;
-		// Verify header.
-		VkPipelineCacheHeader *header = (VkPipelineCacheHeader *)buffer.get();
-		if (!success || header->version != VK_PIPELINE_CACHE_HEADER_VERSION_ONE) {
-			// Bad header, don't do anything.
-			WARN_LOG(Log::G3D, "Bad Vulkan pipeline cache header - ignoring");
+		// andr36oid: see SavePipelineCache. Data that doesn't match this device and driver, or whose
+		// checksum is wrong, is skipped; the pipeline list below still loads and compiles as before.
+		A36RawCacheHeader h{};
+		if (fread(&h, sizeof(h), 1, file) != 1 || h.magic != A36_RAW_CACHE_MAGIC || h.size > A36_RAW_CACHE_MAX) {
+			WARN_LOG(Log::G3D, "No usable driver pipeline cache header");
 			return false;
 		}
-		if (0 != memcmp(header->uuid, vulkan_->GetPhysicalDeviceProperties().properties.pipelineCacheUUID, VK_UUID_SIZE)) {
-			// Wrong hardware/driver/etc.
-			WARN_LOG(Log::G3D, "Bad Vulkan pipeline cache UUID - ignoring");
-			return false;
-		}
-
-		VkPipelineCacheCreateInfo pc{ VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO };
-		pc.pInitialData = buffer.get();
-		pc.initialDataSize = size;
-		pc.flags = 0;
-		VkPipelineCache cache;
-		VkResult res = vkCreatePipelineCache(vulkan_->GetDevice(), &pc, nullptr, &cache);
-		if (res != VK_SUCCESS) {
-			return false;
+		if (h.size) {
+			auto buffer = std::make_unique<uint8_t[]>(h.size);
+			if (fread(buffer.get(), 1, h.size, file) != h.size) {
+				WARN_LOG(Log::G3D, "Driver pipeline cache cut short");
+				return false;
+			}
+			const VkPhysicalDeviceProperties &props = vulkan_->GetPhysicalDeviceProperties().properties;
+			VkPipelineCacheHeaderVersionOne vh{};
+			memcpy(&vh, buffer.get(), std::min((size_t)h.size, sizeof(vh)));
+			const bool match = h.size >= sizeof(vh) && XXH3_64bits(buffer.get(), h.size) == h.hash &&
+				h.vendorID == props.vendorID && h.deviceID == props.deviceID && h.driverVersion == props.driverVersion &&
+				!memcmp(h.uuid, props.pipelineCacheUUID, VK_UUID_SIZE) &&
+				vh.headerVersion == VK_PIPELINE_CACHE_HEADER_VERSION_ONE && vh.headerSize >= sizeof(vh) && vh.headerSize <= h.size &&
+				vh.vendorID == props.vendorID && vh.deviceID == props.deviceID &&
+				!memcmp(vh.pipelineCacheUUID, props.pipelineCacheUUID, VK_UUID_SIZE);
+			if (!match) {
+				WARN_LOG(Log::G3D, "Driver pipeline cache is from another device or driver, or damaged - ignoring it");
+			} else {
+				VkPipelineCacheCreateInfo pc{ VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO };
+				pc.pInitialData = buffer.get();
+				pc.initialDataSize = h.size;
+				VkPipelineCache cache = VK_NULL_HANDLE;
+				if (vkCreatePipelineCache(vulkan_->GetDevice(), &pc, nullptr, &cache) == VK_SUCCESS) {
+					if (!pipelineCache_) {
+						pipelineCache_ = cache;
+					} else {
+						vkMergePipelineCaches(vulkan_->GetDevice(), pipelineCache_, 1, &cache);
+						vkDestroyPipelineCache(vulkan_->GetDevice(), cache, nullptr);
+					}
+					NOTICE_LOG(Log::G3D, "Loaded Vulkan driver pipeline cache (%d bytes).", (int)h.size);
+				}
+			}
 		}
 		if (!pipelineCache_) {
-			pipelineCache_ = cache;
-		} else {
-			vkMergePipelineCaches(vulkan_->GetDevice(), pipelineCache_, 1, &cache);
+			VkPipelineCacheCreateInfo pc{ VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO };
+			if (vkCreatePipelineCache(vulkan_->GetDevice(), &pc, nullptr, &pipelineCache_) != VK_SUCCESS) {
+				WARN_LOG(Log::G3D, "vkCreatePipelineCache failed, highly unexpected");
+				return false;
+			}
 		}
-		NOTICE_LOG(Log::G3D, "Loaded Vulkan binary pipeline cache (%d bytes).", (int)size);
-		// Note that after loading the cache, it's still a good idea to pre-create the various pipelines.
 	} else {
 		if (!pipelineCache_) {
 			VkPipelineCacheCreateInfo pc{ VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO };
