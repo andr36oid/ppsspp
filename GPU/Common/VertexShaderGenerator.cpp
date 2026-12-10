@@ -15,6 +15,9 @@
 // Official git repository and contact information can be found at
 // https://github.com/hrydgard/ppsspp and http://www.ppsspp.org/.
 
+#include <algorithm>
+#include <string>
+
 #include "Common/StringUtils.h"
 #include "Common/GPU/OpenGL/GLFeatures.h"
 #include "Common/GPU/ShaderWriter.h"
@@ -31,6 +34,20 @@
 #undef WRITE
 
 #define WRITE(p, ...) p.F(__VA_ARGS__)
+
+// andr36oid hardware skinning: the weight attribute types for 1-4 weights in w1 (and 5-8 spilling into w2).
+static const char * const boneWeightTypes[5] = { "#ERROR#", "float", "vec2", "vec3", "vec4" };
+
+// Weight i of numBoneWeights, as read in the shader.
+static std::string BoneWeightAttr(int i, int numBoneWeights) {
+	static const char * const comps[4] = { "x", "y", "z", "w" };
+	const char *name = i < 4 ? "w1" : "w2";
+	const int inThisAttr = i < 4 ? std::min(numBoneWeights, 4) : numBoneWeights - 4;
+	if (inThisAttr == 1) {
+		return name;  // A float: no .x on a scalar.
+	}
+	return std::string(name) + "." + comps[i & 3];
+}
 
 // Depth range and viewport
 //
@@ -133,10 +150,21 @@ bool GenerateVertexShader(const VShaderID &id, char *buffer, const ShaderLanguag
 	int ls0 = id.Bits(VS_BIT_LS0, 2);
 	int ls1 = id.Bits(VS_BIT_LS1, 2);
 	bool enableLighting = id.Bit(VS_BIT_LIGHTING_ENABLE);
+	// andr36oid hardware skinning (GPU_USE_HW_SKINNING): the bone weights come in w1 (and w2), the matrices in the bone UBO.
+	const bool enableBones = id.Bit(VS_BIT_ENABLE_BONES) && useHWTransform;
+	if (enableBones && compat.shaderLanguage != GLSL_VULKAN) {
+		// Only GPU_Vulkan sets GPU_USE_HW_SKINNING, so nothing else gets these IDs.
+		*errorString = "Hardware skinning is only implemented for Vulkan";
+		return false;
+	}
+	const int numBoneWeights = enableBones ? 1 + id.Bits(VS_BIT_BONES, 3) : 0;
+	const int boneWeightScale = id.Bits(VS_BIT_WEIGHT_FMTSCALE, 2);
 	// Colors lit on the CPU come in cpulit0 and cpulit1, and are used where cpulit1.a is set.
 	const bool cpuLit = id.Bit(VS_BIT_CPU_LIT) && useHWTransform && enableLighting;
 	// See PVR_UNUSED_DYNAMIC_UBO_OVERRUN: every vertex shader reads the lights UBO, which is bound as dynamic either way.
 	const bool readUnusedLights = compat.shaderLanguage == GLSL_VULKAN && !enableLighting && !doShadeMapping && bugs.Has(Draw::Bugs::PVR_UNUSED_DYNAMIC_UBO_OVERRUN);
+	// The same for the bone UBO, which is in the descriptor set of every draw.
+	const bool readUnusedBones = compat.shaderLanguage == GLSL_VULKAN && !enableBones && bugs.Has(Draw::Bugs::PVR_UNUSED_DYNAMIC_UBO_OVERRUN);
 	int matUpdate = id.Bits(VS_BIT_MATERIAL_UPDATE, 3);
 
 	bool lightUberShader = id.Bit(VS_BIT_LIGHT_UBERSHADER) && enableLighting;  // checking lighting here for the shader test's benefit, in reality if ubershader is set, lighting is set.
@@ -196,6 +224,13 @@ bool GenerateVertexShader(const VShaderID &id, char *buffer, const ShaderLanguag
 		WRITE(p, "layout (std140, set = 0, binding = %d) uniform baseVars {\n%s%s};\n", DRAW_BINDING_DYNUBO_BASE, ub_baseStr, gstate_c.Use(GPU_USE_VIRTUAL_REALITY) ? ub_vrStr : "");
 		if (enableLighting || doShadeMapping || readUnusedLights)
 			WRITE(p, "layout (std140, set = 0, binding = %d) uniform lightVars {\n%s};\n", DRAW_BINDING_DYNUBO_LIGHT, ub_vs_lightsStr);
+		if (enableBones || readUnusedBones)
+			WRITE(p, "layout (std140, set = 0, binding = %d) uniform boneVars {\n%s};\n", DRAW_BINDING_DYNUBO_BONE, ub_vs_bonesStr);
+		if (enableBones) {
+			WRITE(p, "layout (location = %d) in %s w1;\n", (int)PspAttributeLocation::W1, boneWeightTypes[std::min(numBoneWeights, 4)]);
+			if (numBoneWeights > 4)
+				WRITE(p, "layout (location = %d) in %s w2;\n", (int)PspAttributeLocation::W2, boneWeightTypes[numBoneWeights - 4]);
+		}
 
 		if (useHWTransform)
 			WRITE(p, "layout (location = %d) in vec3 position;\n", (int)PspAttributeLocation::POSITION);
@@ -533,12 +568,35 @@ bool GenerateVertexShader(const VShaderID &id, char *buffer, const ShaderLanguag
 			WRITE(p, "  %sv_zw = vec2(outPos.z * outPos.w, outPos.w);\n", compat.vsOutPrefix);
 		}
 	} else {
-		// Step 1: World Transform (bones/skinning is now always handled in decode)
-		WRITE(p, "  vec3 worldpos = mul(vec4(position, 1.0), u_world).xyz;\n");
-		if (hasNormal) {
-			WRITE(p, "  mediump vec3 worldnormal = normalizeOr001(mul(vec4(%snormal, 0.0), u_world).xyz);\n", flipNormal ? "-" : "");
+		// Step 1: World Transform / Skinning. Upstream 2.0 always skins in the decoder, andr36oid can do it here.
+		if (!enableBones) {
+			WRITE(p, "  vec3 worldpos = mul(vec4(position, 1.0), u_world).xyz;\n");
+			if (hasNormal) {
+				WRITE(p, "  mediump vec3 worldnormal = normalizeOr001(mul(vec4(%snormal, 0.0), u_world).xyz);\n", flipNormal ? "-" : "");
+			} else {
+				WRITE(p, "  mediump vec3 worldnormal = normalizeOr001(mul(vec4(0.0, 0.0, %s1.0, 0.0), u_world).xyz);\n", flipNormal ? "-" : "");
+			}
 		} else {
-			WRITE(p, "  mediump vec3 worldnormal = normalizeOr001(mul(vec4(0.0, 0.0, %s1.0, 0.0), u_world).xyz);\n", flipNormal ? "-" : "");
+			// The PSP's weights are fixed point with 1.0 at 128 (8-bit) or 32768 (16-bit), the normalized formats
+			// give x/255 and x/65535. Float weights come as they are.
+			static const char * const rescale[4] = {"", " * 1.9921875", " * 1.999969482421875", ""}; // 2*127.5f/128.f, 2*32767.5f/32768.f, 1.0f};
+			const char *factor = rescale[boneWeightScale];
+
+			WRITE(p, "  mat3x4 skinMatrix = %s * u_bone0", BoneWeightAttr(0, numBoneWeights).c_str());
+			for (int i = 1; i < numBoneWeights; i++) {
+				WRITE(p, " + %s * u_bone%d", BoneWeightAttr(i, numBoneWeights).c_str(), i);
+			}
+			WRITE(p, ";\n");
+
+			WRITE(p, "  vec3 skinnedpos = mul(vec4(position, 1.0), skinMatrix).xyz%s;\n", factor);
+			WRITE(p, "  vec3 worldpos = mul(vec4(skinnedpos, 1.0), u_world).xyz;\n");
+
+			if (hasNormal) {
+				WRITE(p, "  mediump vec3 skinnednormal = mul(vec4(%snormal, 0.0), skinMatrix).xyz%s;\n", flipNormal ? "-" : "", factor);
+			} else {
+				WRITE(p, "  mediump vec3 skinnednormal = mul(vec4(0.0, 0.0, %s1.0, 0.0), skinMatrix).xyz%s;\n", flipNormal ? "-" : "", factor);
+			}
+			WRITE(p, "  mediump vec3 worldnormal = normalizeOr001(mul(vec4(skinnednormal, 0.0), u_world).xyz);\n");
 		}
 		if (enableLighting || doShadeMapping) {
 			// The viewer is at infinity along view space +z: in world space, the view matrix's third column.
@@ -1058,6 +1116,10 @@ bool GenerateVertexShader(const VShaderID &id, char *buffer, const ShaderLanguag
 	if (readUnusedLights) {
 		// Declaring the block isn't enough, it has to be read. The ambient alpha is never below zero.
 		WRITE(p, "  if (u_ambient.w < -1.0) outPos.x += 1.0;\n");
+	}
+	if (readUnusedBones) {
+		// Likewise. The bone buffer of a draw that doesn't skin holds no such value.
+		WRITE(p, "  if (u_bone0[0].x < -3.0e38) outPos.x += 1.0;\n");
 	}
 	// We've named the output gl_Position in HLSL as well.
 	WRITE(p, "  %sgl_Position = outPos;\n", compat.vsOutPrefix);

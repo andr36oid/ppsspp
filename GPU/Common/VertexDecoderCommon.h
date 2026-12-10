@@ -149,6 +149,9 @@ struct JitLookup {
 	JitStepFunction jitFunc;
 };
 
+// Collapse to less skinning shaders to reduce shader switching, which is expensive.
+int TranslateNumBones(int bones);
+
 typedef void (*JittedVertexDecoder)(const u8 *src, u8 *dst, int count, const UVScale *uvScaleOffset);
 
 struct VertexDecoderOptions {
@@ -174,10 +177,28 @@ inline float PrescaleUV(float value, float scale, float offset) {
 #endif
 }
 
-inline uint32_t GetVertTypeID(uint32_t vertType, int uvGenMode) {
+// andr36oid hardware skinning: a decoder whose ID has this bit leaves weighted vertices unskinned, and outputs
+// the weights for the vertex shader to skin with (GPU_USE_HW_SKINNING). Without it, the decoder skins, as
+// upstream 2.0 always does, so only callers that ask for it get the shader path.
+enum : uint32_t {
+	VERTTYPEID_SKIN_IN_SHADER = 1 << 26,
+};
+
+inline uint32_t GetVertTypeID(uint32_t vertType, int uvGenMode, bool skinInShader = false) {
 	// As the decoder depends on the UVGenMode when we use UV prescale, we simply mash it
 	// into the top of the verttype where there are unused bits.
-	return (vertType & 0xFFFFFF) | (uvGenMode << 24);
+	return (vertType & 0xFFFFFF) | (uvGenMode << 24) | (skinInShader ? VERTTYPEID_SKIN_IN_SHADER : 0);
+}
+
+// Whether a draw of this vertType goes to the shader skinning path: weighted, not through mode, use flag set.
+// Through mode isn't transformed, so its weights are left to the decoder like before.
+inline bool UseSkinInShader(uint32_t vertType) {
+	return gstate_c.Use(GPU_USE_HW_SKINNING) && (vertType & GE_VTYPE_WEIGHT_MASK) != 0 && (vertType & GE_VTYPE_THROUGH_MASK) == 0;
+}
+
+// For a vertTypeID (or a decoder's VertexType()): weighted vertices whose skinning the vertex shader does.
+inline bool VertTypeIDSkinInShader(uint32_t vertTypeID) {
+	return (vertTypeID & VERTTYPEID_SKIN_IN_SHADER) != 0 && (vertTypeID & GE_VTYPE_WEIGHT_MASK) != 0 && (vertTypeID & GE_VTYPE_THROUGH_MASK) == 0;
 }
 
 inline GETexMapMode VertTypeIDUVGenMode(uint32_t vertType) {
@@ -307,6 +328,8 @@ public:
 
 	bool throughmode;
 	bool skinInDecode;
+	// The weights are output for the vertex shader to skin with (VERTTYPEID_SKIN_IN_SHADER). Positions and normals are unskinned.
+	bool skinInShader;
 	// With morph and weights, this can be more than 256 bytes.
 	u16 size;
 	u8 onesize_;

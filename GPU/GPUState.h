@@ -485,7 +485,8 @@ enum : u32 {
 	GPU_USE_DEPTH_CLAMP = FLAG_BIT(14),
 	GPU_USE_SAMPLER_LOD_CONTROL = FLAG_BIT(15),
 	GPU_USE_DEPTH_TEXTURE = FLAG_BIT(16),
-	// Free bit: 17
+	// Weighted vertices skinned in the vertex shader instead of the vertex decoder (andr36oid, Vulkan only).
+	GPU_USE_HW_SKINNING = FLAG_BIT(17),
 	// Free bit: 18
 	GPU_USE_FRAMEBUFFER_ARRAYS = FLAG_BIT(19),
 	GPU_USE_FRAMEBUFFER_FETCH = FLAG_BIT(20),

@@ -855,8 +855,10 @@ void GPUCommonHW::FastRunLoop(DisplayList &list) {
 }
 
 void GPUCommonHW::Execute_VertexTypeSkinning(u32 op, u32 diff) {
-	// Don't flush when weight count changes.
-	if (diff & ~GE_VTYPE_WEIGHTCOUNT_MASK) {
+	// Don't flush when weight count changes. Except when the vertex shader skins (andr36oid hardware skinning): the
+	// queued draws aren't decoded yet, and the weight count picks the shader.
+	const bool skinInShader = UseSkinInShader(gstate.vertType) || UseSkinInShader(gstate.vertType ^ diff);
+	if (diff & ~(skinInShader ? 0 : GE_VTYPE_WEIGHTCOUNT_MASK)) {
 		// Restore and flush
 		gstate.vertType ^= diff;
 		Flush();
@@ -979,7 +981,7 @@ void GPUCommonHW::Execute_Prim(u32 op, u32 diff) {
 	// cull mode
 	int cullMode = gstate.getCullMode();
 
-	uint32_t vertTypeID = GetVertTypeID(vertexType, gstate.getUVGenMode());
+	uint32_t vertTypeID = GetVertTypeID(vertexType, gstate.getUVGenMode(), UseSkinInShader(vertexType));
 	VertexDecoder *decoder = drawEngineCommon_->GetVertexDecoder(vertTypeID);
 
 	// Nothing is mapped past the end of RAM or VRAM, so a draw running off the end would fault on the first read.
@@ -1114,7 +1116,8 @@ void GPUCommonHW::Execute_Prim(u32 op, u32 diff) {
 	// above for each one. This can be expanded to support additional games that intersperse
 	// PRIM commands with other commands. A special case is Earth Defence Force 2 that changes culling mode
 	// between each prim, we just change the triangle winding right here to still be able to join draw calls.
-	constexpr uint32_t vtypeCheckMask = ~GE_VTYPE_WEIGHTCOUNT_MASK;
+	// With hardware skinning (andr36oid), a weight count change is a new shader and has to flush, which Execute_VertexTypeSkinning does.
+	const uint32_t vtypeCheckMask = gstate_c.Use(GPU_USE_HW_SKINNING) ? 0xFFFFFFFF : ~GE_VTYPE_WEIGHTCOUNT_MASK;
 
 	if (readsFramebufferPerDraw) {
 		drawEngineCommon_->Flush();
@@ -1204,7 +1207,7 @@ void GPUCommonHW::Execute_Prim(u32 op, u32 diff) {
 				drawEngineCommon_->FlushSkin();
 				canExtend = false;  // TODO: Might support extending between some vertex types in the future.
 				vertexType = (GEVertexType)(data);
-				vertTypeID = GetVertTypeID(vertexType, gstate.getUVGenMode());
+				vertTypeID = GetVertTypeID(vertexType, gstate.getUVGenMode(), UseSkinInShader(vertexType));
 				decoder = drawEngineCommon_->GetVertexDecoder(vertTypeID);
 			}
 			break;

@@ -378,7 +378,8 @@ enum class VulkanCacheDetectFlags {
 };
 
 #define CACHE_HEADER_MAGIC 0xff51f420 
-#define CACHE_VERSION 69
+// andr36oid: + 1000, so our VShaderID bits 16-21 (hardware skinning) never meet an upstream cache, nor an upstream bump ours.
+#define CACHE_VERSION 1069
 
 struct VulkanCacheHeader {
 	uint32_t magic;

@@ -252,6 +252,12 @@ u32 GPU_Vulkan::CheckGPUFeatures() const {
 	}
 
 	features |= GPU_USE_FRAMEBUFFER_ARRAYS;
+
+	// andr36oid: hand skinning back to the GPU. Changing it changes the use flags, which clears the shaders and
+	// pipelines, and the disk cache saved with the other setting is ignored.
+	if (g_Config.bHardwareSkinning) {
+		features |= GPU_USE_HW_SKINNING;
+	}
 	return CheckGPUFeaturesLate(features);
 }
 

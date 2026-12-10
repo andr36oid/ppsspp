@@ -156,6 +156,9 @@ enum class PspAttributeLocation {
 	CPU_LIT1 = 4,
 	COLOR0 = 5,
 	COLOR1 = 6,
+	// andr36oid hardware skinning (Vulkan): the bone weights, 1-4 and 5-8. Upstream had them at 3 and 4.
+	W1 = 7,
+	W2 = 8,
 
 	COUNT
 };

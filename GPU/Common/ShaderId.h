@@ -41,7 +41,10 @@ enum VShaderBit : uint8_t {
 	// Free bit: 11
 	VS_BIT_UVGEN_MODE = 12,  // 2 bits
 	VS_BIT_UVPROJ_MODE = 14,  // 2 bits
-	// Free bits: 16-21
+	// andr36oid hardware skinning (GPU_USE_HW_SKINNING). Zero in every other ID, as in upstream 2.0.
+	VS_BIT_ENABLE_BONES = 16,
+	VS_BIT_WEIGHT_FMTSCALE = 17,  // only two bits
+	VS_BIT_BONES = 19,  // 3 should be enough to represent 1-8 bones.
 	VS_BIT_FS_MINMAX_DISCARD = 22, // Do min/max and/or depth clamp in the fragment shader. It just means we need to forward Z and W to the fragment shader.
 	VS_BIT_FS_DEPTH_CLAMP = 23, // Do depth clamp in the fragment shader.
 	VS_BIT_LIGHTING_ENABLE = 24,

@@ -758,7 +758,8 @@ enum class CacheDetectFlags {
 };
 
 #define CACHE_HEADER_MAGIC 0x83277592
-#define CACHE_VERSION 52
+// andr36oid: + 1000, see ShaderManagerVulkan.cpp.
+#define CACHE_VERSION 1052
 
 struct CacheHeader {
 	uint32_t magic;

@@ -398,7 +398,14 @@ bool TestVertexShaders(bool vr) {
 				buffer[j][0] = '\0';
 				continue;
 			}
-			generateSuccess[j] = GenerateVShader(id, buffer[j], languages[j], bugs, &genErrorString[j]);
+			VShaderID langId = id;
+			if (languages[j] != ShaderLanguage::GLSL_VULKAN) {
+				// andr36oid hardware skinning is Vulkan only.
+				langId.SetBit(VS_BIT_ENABLE_BONES, false);
+				langId.SetBits(VS_BIT_BONES, 3, 0);
+				langId.SetBits(VS_BIT_WEIGHT_FMTSCALE, 2, 0);
+			}
+			generateSuccess[j] = GenerateVShader(langId, buffer[j], languages[j], bugs, &genErrorString[j]);
 			if (!genErrorString[j].empty()) {
 				if (g_testLog) {
 					printf("%s\n", genErrorString[j].c_str());

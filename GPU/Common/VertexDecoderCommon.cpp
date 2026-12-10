@@ -54,6 +54,13 @@ inline int align(int n, int align) {
 	return (n + (align - 1)) & ~(align - 1);
 }
 
+// Map 1-4 bones to 4 bones. works fine.
+int TranslateNumBones(int bones) {
+	if (!bones) return 0;
+	if (bones < 4) return 4;
+	return bones;
+}
+
 static int DecFmtSize(u8 fmt) {
 	switch (fmt) {
 	case DEC_NONE: return 0;
@@ -1229,7 +1236,8 @@ void VertexDecoder::SetVertexType(u32 fmt, const VertexDecoderOptions &options, 
 	}
 
 	const bool callerSkins = weighttype != 0 && !throughmode && options.callerSkins;
-	skinInDecode = weighttype != 0 && !callerSkins;
+	skinInShader = !callerSkins && VertTypeIDSkinInShader(fmt);
+	skinInDecode = weighttype != 0 && !callerSkins && !skinInShader;
 	if (weighttype) { // && nweights?
 		weightoff = size;
 		//size = align(size, wtalign[weighttype]);	unnecessary

@@ -667,6 +667,12 @@ void DrawEngineCommon::CheckSkinnedMinMaxZ(bool useHWTransform) {
 		clipInfoFlags_ |= ClipInfoFlags::MinMaxZDiscard;
 		return;
 	}
+	if (dec_->skinInShader) {
+		// andr36oid hardware skinning: the vertices are only skinned in the vertex shader, so there's no Z range to
+		// check on the CPU. Discard in the fragment shader like software transform does, the GPU has room for it.
+		clipInfoFlags_ |= ClipInfoFlags::MinMaxZDiscard;
+		return;
+	}
 
 	// Into decoded_, where the backends put skinned vertices anyway. Then the screen Z of each, as in
 	// TestBoundingBoxFast: four at a time, and only z and w.
@@ -1415,6 +1421,10 @@ void DrawEngineCommon::SkipPrim(GEPrimitiveType prim, int vertexCount, const Ver
 
 // vertTypeID is the vertex type but with the UVGen mode smashed into the top bits.
 bool DrawEngineCommon::SubmitPrim(const void *verts, const void *inds, GEPrimitiveType prim, int vertexCount, const VertexDecoder *dec, u32 vertTypeID, bool clockwise, int *bytesRead, ClipInfoFlags clipInfoFlags) {
+	if (vertTypeID != lastVType_ && HasQueuedSkinInShader()) {
+		// andr36oid hardware skinning: queued draws for the shader's skinning can't be decoded by another decoder.
+		Flush();
+	}
 	const GEPrimitiveType realPrim = prim != GE_PRIM_KEEP_PREVIOUS ? prim : (prevPrim_ == GE_PRIM_INVALID ? GE_PRIM_POINTS : prevPrim_);
 	const int expanded = ExpandedVertexCount(realPrim, vertexCount);
 	if (expanded > VERTEX_BUFFER_MAX) {
@@ -1560,6 +1570,15 @@ bool DrawEngineCommon::SubmitPrim(const void *verts, const void *inds, GEPrimiti
 		Flush();
 	}
 	return true;
+}
+
+void DrawEngineCommon::SkinOnCpuInstead() {
+	_dbg_assert_(dec_ && dec_->skinInShader);
+	_dbg_assert_(decodeVertsCounter_ == 0);
+	const u32 vertTypeID = lastVType_ & ~VERTTYPEID_SKIN_IN_SHADER;
+	dec_ = GetVertexDecoder(vertTypeID);
+	lastVType_ = vertTypeID;
+	gstate_c.Dirty(DIRTY_VERTEXSHADER_STATE);
 }
 
 void DrawEngineCommon::DecodeVerts(const VertexDecoder *dec, u8 *dest) {

@@ -46,6 +46,9 @@ std::string VShaderID::Description(bool includeID) const {
 		desc.W(uvprojModes[uvprojMode]);
 	}
 
+	if (Bit(VS_BIT_ENABLE_BONES)) desc.F("Bones:%d ", Bits(VS_BIT_BONES, 3) + 1);
+	if (Bits(VS_BIT_WEIGHT_FMTSCALE, 2)) desc.F("WScale:%d ", Bits(VS_BIT_WEIGHT_FMTSCALE, 2));
+
 	int ls0 = Bits(VS_BIT_LS0, 2);
 	int ls1 = Bits(VS_BIT_LS1, 2);
 
@@ -131,6 +134,16 @@ void ComputeVertexShaderID(VShaderID *id_out, u32 vertType, bool useHWTransform,
 					id.SetBits(VS_BIT_LIGHT0_TYPE + 4 * l, 2, gstate.getLightType(l));
 				}
 			}
+		}
+
+		// Bones. Only decoders made for GPU_USE_HW_SKINNING leave the skinning to the shader (VertTypeIDSkinInShader),
+		// and that's part of the vertType here, so a shader that skins is never picked for vertices skinned on the CPU.
+		const bool enableBones = VertTypeIDSkinInShader(vertType);
+		id.SetBit(VS_BIT_ENABLE_BONES, enableBones);
+		if (enableBones) {
+			id.SetBits(VS_BIT_BONES, 3, TranslateNumBones(vertTypeGetNumBoneWeights(vertType)) - 1);
+			// The weights stay in the game's format (U8/U16 normalized, or float), the shader rescales them.
+			id.SetBits(VS_BIT_WEIGHT_FMTSCALE, 2, (vertType & GE_VTYPE_WEIGHT_MASK) >> GE_VTYPE_WEIGHT_SHIFT);
 		}
 
 		if (gstate.isLightingEnabled()) {

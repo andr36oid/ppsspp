@@ -259,6 +259,11 @@ void BuildGraphicsSettings(SettingsPage *page) {
 
 	page->Setting(&g_Config.bReplaceTextures);
 
+	// andr36oid: work moved off a slow CPU. Skinning on the GPU is Vulkan only.
+	page->Setting(&g_Config.bHardwareSkinning).EnabledFunc([] {
+		return !g_Config.bSoftwareRendering && g_Config.iGPUBackend == (int)GPUBackend::VULKAN;
+	}).Hint({I18NCat::GRAPHICS, "HardwareSkinning Tip", "Animated 3D models are skinned on the GPU instead of the CPU. Vulkan only"});
+
 	DisplayLayoutConfig &config = g_Config.GetDisplayLayoutConfig(g_display.GetDeviceOrientation());
 
 	page->Header("Display");

@@ -126,6 +126,12 @@ public:
 		}
 	}
 
+	// andr36oid hardware skinning: whether queued draws, not decoded yet, leave their skinning to the vertex shader.
+	// Those need the bone matrices and vertex type they were submitted with when they're flushed.
+	bool HasQueuedSkinInShader() const {
+		return numDrawVerts_ > decodeVertsCounter_ && dec_ && dec_->skinInShader;
+	}
+
 	// maxVerts: how many vertices fit in valid memory from the current vertex address.
 	int ExtendNonIndexedPrim(const uint32_t *cmd, const uint32_t *stall, const VertexDecoder *dec, u32 vertTypeID, bool clockwise, int *bytesRead, bool isTriangle, ClipInfoFlags clipInfoFlags, int maxVerts);
 	bool SubmitPrim(const void *verts, const void *inds, GEPrimitiveType prim, int vertexCount, const VertexDecoder *dec, u32 vertTypeID, bool clockwise, int *bytesRead, ClipInfoFlags clipInfoFlags);
@@ -220,6 +226,9 @@ protected:
 	// For an active CpuClip: decodes the vertices into decoded_ and the indices into decIndex_, then clips and culls
 	// them there. clip->numVerts vertices of clip->fmt are then in decoded_, to be pushed.
 	void DecodeClipCull(CpuClip *clip, GEPrimitiveType *prim, int *vertexCount, int *maxIndex, bool *useElements);
+	// andr36oid hardware skinning: for a flush that needs the queued draws skinned on the CPU after all (software
+	// transform, CPU clipping), switches them to the decoder that skins. None of them is decoded yet then.
+	void SkinOnCpuInstead();
 	// Resolves ClipInfoFlags::MinMaxZCheck, decoding the vertices into decoded_ to do so. At the start of the flush,
 	// before the flags are compared with the last ones.
 	void CheckSkinnedMinMaxZ(bool useHWTransform);

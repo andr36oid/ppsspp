@@ -249,6 +249,11 @@ void DrawEngineVulkan::Flush() {
 			useHWTransform = false;
 		}
 	}
+	// andr36oid hardware skinning: what can't use the vertex shader's skinning gets the vertices skinned on the CPU.
+	// Skinned draws skip the bounding box test, so they're never CpuCull now, but that would need them too.
+	if (dec_->skinInShader && (!useHWTransform || ((clipInfoFlags_ & ClipInfoFlags::Valid) && (clipInfoFlags_ & ClipInfoFlags::CpuCull)))) {
+		SkinOnCpuInstead();
+	}
 	CheckSkinnedMinMaxZ(useHWTransform);
 	if (clipInfoFlags_ != lastClipInfoFlags_) {
 		ClipInfoFlags changed = (ClipInfoFlags)((u32)clipInfoFlags_ ^ (u32)lastClipInfoFlags_);
