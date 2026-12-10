@@ -980,7 +980,7 @@ static constexpr ConfigSetting graphicsSettings[] = {
 	ConfigSetting("SoftwareDisableDithering", SETTING(g_Config, bSoftwareDisableDithering), false, CfgFlag::PER_GAME),
 	ConfigSetting("HardwareTransformDebug", SETTING(g_Config, bHardwareTransform), true, CfgFlag::PER_GAME | CfgFlag::REPORT)
 		.Label(I18NCat::GRAPHICS, "Hardware Transform"),
-	ConfigSetting("HardwareSkinning", SETTING(g_Config, bHardwareSkinning), true, CfgFlag::PER_GAME | CfgFlag::REPORT)
+	ConfigSetting("HardwareSkinning", SETTING(g_Config, bHardwareSkinning), false, CfgFlag::PER_GAME | CfgFlag::REPORT)
 		.Label(I18NCat::GRAPHICS, "Hardware skinning"),
 	ConfigSetting("ThreadedTessellation", SETTING(g_Config, bThreadedTessellation), true, CfgFlag::PER_GAME | CfgFlag::REPORT)
 		.Label(I18NCat::GRAPHICS, "Threaded curved-surface tessellation"),
