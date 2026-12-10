@@ -134,6 +134,8 @@ R"(  mat4 u_proj_lens;
 // useBufferedRendering is only used to determine the rotation uniform.
 void BaseUpdateUniforms(UB_VS_FS_Base *ub, uint64_t dirtyUniforms, bool useBufferedRendering, bool pixelMapped);
 void LightUpdateUniforms(UB_VS_Lights *ub, uint64_t dirtyUniforms);
+// andr36oid hardware skinning: the bone matrices the dirty bits say changed.
+void BoneUpdateUniforms(UB_VS_Bones *ub, uint64_t dirtyUniforms);
 // Call for every draw after BaseUpdateUniforms: the HUD guess depends on state that dirties nothing.
 // Replaces the base view with the left eye's.
 void VRUpdateUniforms(UB_VS_FS_Base *base, UB_VS_VR *vr, uint64_t dirtyUniforms);

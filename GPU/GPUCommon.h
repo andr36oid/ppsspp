@@ -387,6 +387,9 @@ protected:
 	void UpdatePC(u32 currentPC, u32 newPC);
 	void UpdateState(GPURunState state);
 	void FastLoadBoneMatrix(u32 target);
+	// andr36oid hardware skinning: before count bone matrix words from src (GE commands) are loaded at float index
+	// first, flushes the queued draws the vertex shader skins if they change any, and dirties those matrices.
+	void BeforeBoneMatrixLoad(u32 first, const u32_le *src, int count);
 	void FlushImm();
 	void DoBlockTransfer(u32 skipDrawReason);
 	// Does a block transfer's copy itself and returns true, when the backend needs to.

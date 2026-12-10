@@ -94,6 +94,7 @@ struct Uniforms {
 	UB_VS_FS_Base ub_base{};
 	UB_VS_VR ub_vr{};  // Right after ub_base, pushed with it in VR.
 	UB_VS_Lights ub_lights{};
+	UB_VS_Bones ub_bones{};  // andr36oid hardware skinning.
 };
 
 enum class ClipInfoFlags;
@@ -135,6 +136,10 @@ public:
 	}
 	uint32_t PushLightBuffer(VulkanPushPool *dest, VkBuffer *buf) const {
 		return dest->Push(&uniforms_->ub_lights, sizeof(uniforms_->ub_lights), uboAlignment_, buf);
+	}
+	// TODO: Only push half the bone buffer if we only have four bones.
+	uint32_t PushBoneBuffer(VulkanPushPool *dest, VkBuffer *buf) const {
+		return dest->Push(&uniforms_->ub_bones, sizeof(uniforms_->ub_bones), uboAlignment_, buf);
 	}
 
 	static bool LoadCacheFlags(FILE *f, DrawEngineVulkan *drawEngine);

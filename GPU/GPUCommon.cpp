@@ -529,6 +529,9 @@ void GPUCommon::ResetMatrices() {
 
 	// Assume all the matrices changed, so dirty things related to them.
 	gstate_c.Dirty(DIRTY_WORLDMATRIX | DIRTY_VIEWMATRIX | DIRTY_PROJMATRIX | DIRTY_TEXMATRIX | DIRTY_FRAGMENTSHADER_STATE);
+	if (gstate_c.Use(GPU_USE_HW_SKINNING)) {
+		gstate_c.Dirty(DIRTY_BONE_UNIFORMS);
+	}
 }
 
 void GPUCommon::CopyMatricesToVisible() {
@@ -1672,11 +1675,34 @@ void GPUCommon::Execute_Unknown(u32 op, u32 diff) {
 	// Do nothing. We used to report here, but we're confident we have them all so no need to report unknown.
 }
 
+void GPUCommon::BeforeBoneMatrixLoad(u32 first, const u32_le *src, int count) {
+	if (!gstate_c.Use(GPU_USE_HW_SKINNING)) {
+		// Skinned in the decoder, which reads the matrices at once. Nothing to flush or upload.
+		return;
+	}
+	const u32 *dst = (const u32 *)gstate.boneMatrix;
+	u64 changed = 0;
+	for (int i = 0; i < count && first + i < 96; i++) {
+		if ((u32)(src[i] << 8) != dst[first + i]) {
+			changed |= DIRTY_BONEMATRIX0 << ((first + i) / 12);
+		}
+	}
+	if (!changed) {
+		// Games load the same matrices over and over, that shouldn't split the batch.
+		return;
+	}
+	if (drawEngineCommon_->HasQueuedSkinInShader()) {
+		drawEngineCommon_->Flush();
+	}
+	gstate_c.Dirty(changed);
+}
+
 void GPUCommon::FastLoadBoneMatrix(u32 target) {
 	const u32 num = gstate.boneMatrixNumber & 0x7F;
 	_dbg_assert_msg_(num + 12 <= 96, "FastLoadBoneMatrix would corrupt memory");
 	const u32 mtxNum = num / 12;
 
+	BeforeBoneMatrixLoad(num, (const u32_le *)Memory::GetPointerUnchecked(target), 12);
 	gstate.FastLoadBoneMatrix(target);
 
 	cyclesExecuted += 2 * 14;  // one to reset the counter, 12 to load the matrix, and a return.
@@ -1920,6 +1946,13 @@ void GPUCommon::Execute_BoneMtxNum(u32 op, u32 diff) {
 	}
 
 	if (fastLoad) {
+		if (gstate_c.Use(GPU_USE_HW_SKINNING)) {
+			int n = 0;
+			while (n < end && (src[n] >> 24) == GE_CMD_BONEMATRIXDATA) {
+				n++;
+			}
+			BeforeBoneMatrixLoad(op & 0x7F, src, n);
+		}
 		while ((src[i] >> 24) == GE_CMD_BONEMATRIXDATA) {
 			dst[i] = src[i] << 8;
 			if (++i >= end) {
@@ -1941,7 +1974,9 @@ void GPUCommon::Execute_BoneMtxData(u32 op, u32 diff) {
 	int num = gstate.boneMatrixNumber & 0x00FFFFFF;
 	u32 newVal = op << 8;
 	if (num < 96 && newVal != ((const u32 *)gstate.boneMatrix)[num]) {
-		// Bone matrices should NOT flush, as we're always doing skinning in decode nowadays!
+		// Bone matrices should NOT flush when skinning in decode. With hardware skinning (andr36oid) they do.
+		const u32_le src = op;
+		BeforeBoneMatrixLoad(num, &src, 1);
 		((u32 *)gstate.boneMatrix)[num] = newVal;
 	}
 	num++;
