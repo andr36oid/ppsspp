@@ -18,9 +18,12 @@
 #include <algorithm>
 #include <cmath>
 #include <atomic>
+#include <cstdio>
+#include <cstring>
 #include <mutex>
 #include <vector>
 
+#include "Common/File/FileUtil.h"
 #include "Common/Serialize/Serializer.h"
 #include "Common/Serialize/SerializeFuncs.h"
 #include "Common/Math/math_util.h"
@@ -121,6 +124,82 @@ static u32 ctrlUnsampledPresses = 0;
 // These buttons are not affected by rapid fire (neither is analog.)
 const u32 CTRL_EMU_RAPIDFIRE_MASK = CTRL_UP | CTRL_DOWN | CTRL_LEFT | CTRL_RIGHT;
 
+// andr36oid benchmark input: when PSP/SYSTEM/a36-bench-input.txt exists, its lines
+// "<seconds> <buttons hex> <stick x> <stick y> [loop]" are pressed for the game, timed in
+// emulated time from the last save state load (or game start). Unlike a replay through
+// the host's input devices this does not drift when the game runs below full speed, so
+// every run walks the same path. No file, no effect.
+struct A36BenchEvent { double t; u32 buttons; u8 x, y; };
+static std::vector<A36BenchEvent> a36Bench;
+static double a36BenchLoop;
+static u64 a36BenchBase;
+// Recording: with PSP/SYSTEM/a36-bench-record present, what the player presses goes to
+// a36-bench-recorded.txt in the same format, restarted at every save state load.
+static FILE *a36Rec;
+static u32 a36RecButtons;
+static u8 a36RecX, a36RecY;
+
+static void A36BenchLoad() {
+	a36Bench.clear();
+	a36BenchLoop = 0.0;
+	a36BenchBase = 0;
+	if (a36Rec) {
+		fclose(a36Rec);
+		a36Rec = nullptr;
+	}
+	if (File::Exists(GetSysDirectory(DIRECTORY_SYSTEM) / "a36-bench-record")) {
+		a36Rec = File::OpenCFile(GetSysDirectory(DIRECTORY_SYSTEM) / "a36-bench-recorded.txt", "w");
+		a36RecButtons = 0xFFFFFFFF;
+		return;
+	}
+	FILE *f = File::OpenCFile(GetSysDirectory(DIRECTORY_SYSTEM) / "a36-bench-input.txt", "r");
+	if (!f)
+		return;
+	char line[128];
+	while (fgets(line, sizeof(line), f)) {
+		double t; unsigned int b = 0, x = 128, y = 128; char word[16] = "";
+		int n = sscanf(line, "%lf %x %u %u %15s", &t, &b, &x, &y, word);
+		if (n < 4)
+			continue;
+		a36Bench.push_back({ t, (u32)b, (u8)x, (u8)y });
+		if (n == 5 && !strcmp(word, "loop"))
+			a36BenchLoop = t;
+	}
+	fclose(f);
+}
+
+static void A36BenchApply(u32 &buttons, u8 analog[2][2], u64 t) {
+	if (a36Rec) {
+		if (a36BenchBase == 0 || t < a36BenchBase)
+			a36BenchBase = t;
+		// the stick jitters by a step or two: only note real moves
+		int dx = (int)analog[0][0] - (int)a36RecX, dy = (int)analog[0][1] - (int)a36RecY;
+		if (buttons != a36RecButtons || dx > 6 || dx < -6 || dy > 6 || dy < -6) {
+			a36RecButtons = buttons; a36RecX = analog[0][0]; a36RecY = analog[0][1];
+			fprintf(a36Rec, "%.4f %x %u %u\n", (double)(t - a36BenchBase) / 1000000.0, buttons, a36RecX, a36RecY);
+			fflush(a36Rec);
+		}
+		return;
+	}
+	if (a36Bench.empty())
+		return;
+	if (a36BenchBase == 0 || t < a36BenchBase)
+		a36BenchBase = t;
+	double s = (double)(t - a36BenchBase) / 1000000.0;
+	if (a36BenchLoop > 0.0)
+		s = fmod(s, a36BenchLoop);
+	const A36BenchEvent *ev = nullptr;
+	for (const auto &e : a36Bench) {
+		if (e.t <= s)
+			ev = &e;
+	}
+	if (!ev)
+		return;
+	buttons |= ev->buttons;
+	analog[0][0] = ev->x;
+	analog[0][1] = ev->y;
+}
+
 static void __CtrlUpdateLatch()
 {
 	std::lock_guard<std::mutex> guard(ctrlMutex);
@@ -135,6 +214,7 @@ static void __CtrlUpdateLatch()
 
 	// Copy in the current data to the current buffer.
 	ctrlBufs[ctrlBuf] = ctrlCurrent;
+	A36BenchApply(buttons, ctrlBufs[ctrlBuf].analog, t);
 
 	if (PSP_CoreParameter().compat.flags().DaxterRotatedAnalogStick) {
 		// For some reason, Daxter rotates the analog input. See #17015
@@ -438,6 +518,7 @@ static void __CtrlTimerUpdate(u64 userdata, int cyclesLate)
 
 void __CtrlInit() {
 	ctrlTimer = CoreTiming::RegisterEvent("CtrlSampleTimer", __CtrlTimerUpdate);
+	A36BenchLoad();
 
 	ctrlIdleReset = -1;
 	ctrlIdleBack = -1;
@@ -472,6 +553,8 @@ void __CtrlDoState(PointerWrap &p)
 	auto s = p.Section("sceCtrl", 1, 3);
 	if (!s)
 		return;
+	if (p.mode == PointerWrap::MODE_READ)
+		A36BenchLoad();
 
 	// Host input from before the load shouldn't show up in the loaded state.
 	ctrlUnsampledPresses = 0;

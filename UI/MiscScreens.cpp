@@ -522,7 +522,7 @@ void LogoScreen::DrawForeground(UIContext &dc) {
 
 #if !PPSSPP_PLATFORM(UWP) || defined(_DEBUG)
 	// Draw the graphics API, except on UWP where it's always D3D11
-	std::string apiName(gr->T(screenManager()->getDrawContext()->GetInfoString(InfoField::APINAME)));
+	std::string apiName = "andr36oid RK3326-optimized w/ " + std::string(gr->T(screenManager()->getDrawContext()->GetInfoString(InfoField::APINAME)));
 #ifdef _DEBUG
 	apiName += ", debug build ";
 	// Add some emoji for testing.
