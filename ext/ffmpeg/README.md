@@ -22,6 +22,11 @@ longer build their 9, 10, 12, 14 and 16-bit variants of every function. Those we
 of code, which the linker kept because the DSP init functions pick a variant by bit depth at run
 time.
 
+andr36oid: `libavcodec/aarch64` and `libavutil/aarch64` are back, from the same ppsspp-ffmpeg
+commit `b87f7c6`, unchanged: the NEON assembly the decoders and FFT use, and its init files. Only
+`ext/ffmpeg-build/CMakeLists.txt` builds them, for arm64 ELF targets, and turns them on in
+`config.h` with `FF_PPSSPP_AARCH64_ASM`. Everything else keeps all assembly off.
+
 Two files are PPSSPP's own: `libavutil/avconfig.h` and `libavutil/ffversion.h`, which FFmpeg's
 configure and `version.sh` would otherwise generate.
 
