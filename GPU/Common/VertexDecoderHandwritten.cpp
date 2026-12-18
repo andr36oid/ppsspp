@@ -242,7 +242,9 @@ void VtxDec_Tu8_C5551_Ps16(const u8 *srcp, u8 *dstp, int count, const UVScale *u
 		int32x2_t a_shifted = vshr_n_s32(vreinterpret_s32_u32(vshl_n_u32(vand_u32(col, amask), 16)), 7);
 		uint32x2_t a = vreinterpret_u32_s32(a_shifted);
 		col = vorr_u32(vorr_u32(r, g), b);
-		col = vorr_u32(col, vand_u32(vshl_n_u32(col, 5), lowbits));
+		// andr36oid: replicate the top 3 bits of each channel into its low bits (>> 5, as RGBA5551ToRGBA8888 and the
+		// SSE2 path do). It was << 5, which left the low bits empty and leaked bits into the next channel.
+		col = vorr_u32(col, vand_u32(vshr_n_u32(col, 5), lowbits));
 		col = vorr_u32(col, a);
 
 		// TODO: Mix into fewer stores.
