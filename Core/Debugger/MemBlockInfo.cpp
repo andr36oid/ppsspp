@@ -587,6 +587,10 @@ std::vector<MemBlockInfo> FindMemInfo(uint32_t start, uint32_t size) {
 		FlushPendingMemInfo();
 	if (pendingNotifyMinAddr2 < start + size && pendingNotifyMaxAddr2 >= start)
 		FlushPendingMemInfo();
+	// andr36oid: the FlushMemInfo thread clears the pending range before it applies the batch it took, so the
+	// check above can see nothing pending while that batch is still being written into the maps. Wait for it
+	// and keep it out while reading.
+	std::lock_guard<std::mutex> guard(pendingReadMutex);
 
 	std::vector<MemBlockInfo> results;
 	allocMap.Find(MemBlockFlags::ALLOC, start, size, results);
@@ -603,6 +607,10 @@ std::vector<MemBlockInfo> FindMemInfoByFlag(MemBlockFlags flags, uint32_t start,
 		FlushPendingMemInfo();
 	if (pendingNotifyMinAddr2 < start + size && pendingNotifyMaxAddr2 >= start)
 		FlushPendingMemInfo();
+	// andr36oid: the FlushMemInfo thread clears the pending range before it applies the batch it took, so the
+	// check above can see nothing pending while that batch is still being written into the maps. Wait for it
+	// and keep it out while reading.
+	std::lock_guard<std::mutex> guard(pendingReadMutex);
 
 	std::vector<MemBlockInfo> results;
 	if (flags & MemBlockFlags::ALLOC)
@@ -650,16 +658,16 @@ static const char *FindWriteTagByFlag(MemBlockFlags flags, uint32_t start, uint3
 }
 
 size_t FormatMemWriteTagAt(char *buf, size_t sz, const char *prefix, uint32_t start, uint32_t size) {
-	const char *tag = FindWriteTagByFlag(MemBlockFlags::WRITE, start, size);
-	if (tag && strcmp(tag, "MemInit") != 0) {
-		return snprintf(buf, sz, "%s%s", prefix, tag);
-	}
-	// Fall back to alloc and texture, especially for VRAM.  We prefer write above.
-	tag = FindWriteTagByFlag(MemBlockFlags::ALLOC | MemBlockFlags::TEXTURE, start, size);
-	if (tag) {
-		return snprintf(buf, sz, "%s%s", prefix, tag);
-	}
-	return snprintf(buf, sz, "%s%08x_size_%08x", prefix, start, size);
+	const uint32_t addr = NormalizeAddress(start);
+	if (pendingNotifyMinAddr1 < addr + size && pendingNotifyMaxAddr1 >= addr)
+		FlushPendingMemInfo();
+	if (pendingNotifyMinAddr2 < addr + size && pendingNotifyMaxAddr2 >= addr)
+		FlushPendingMemInfo();
+	// andr36oid: the FlushMemInfo thread clears the pending range before it applies the batch it took, so the
+	// check above can see nothing pending while that batch is still being written into the maps. Wait for it
+	// and keep it out while reading (the tag strings live in the maps).
+	std::lock_guard<std::mutex> guard(pendingReadMutex);
+	return FormatMemWriteTagAtNoFlush(buf, sz, prefix, start, size);
 }
 
 size_t FormatMemWriteTagAtNoFlush(char *buf, size_t sz, const char *prefix, uint32_t start, uint32_t size) {
