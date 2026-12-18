@@ -121,6 +121,7 @@ public:
 
 	bool bSeparateSASThread;
 	int iIOTimingMethod;
+	bool bRtcPollSkip;  // andr36oid option from DavPSP 093712227, off by default (not exact)
 	int iLockedCPUSpeed;
 	bool bAutoSaveSymbolMap;
 	bool bCompressSymbols;
@@ -173,6 +174,8 @@ public:
 	bool bSoftwareRenderingJit;
 	bool bHardwareTransform; // only used in the GLES backend
 	bool bSoftwareSkinning;
+	bool bForce30FPS;  // andr36oid option from DavPSP ff987ef76/abd40859d, off by default (not exact: 30 fps cheats, flip delay)
+	bool bVulkanHardwareLines;  // andr36oid option from DavPSP 093712227, off by default (not exact)
 	bool bVendorBugChecksEnabled;
 	bool bUseGeometryShader;
 
@@ -220,6 +223,7 @@ public:
 	float fUISaturation;
 
 	bool bTextureBackoffCache;
+	bool bTextureHashOncePerFrame;  // andr36oid option from DavPSP 7af0ca942/2308b0d6b, off by default (not exact)
 	bool bVertexDecoderJit;
 	int iAppSwitchMode;
 	bool bFullScreen;
@@ -259,6 +263,7 @@ public:
 	int iSkipGPUReadbackMode;  // 0 = off, 1 = skip, 2 = to texture
 	int iSplineBezierQuality; // 0 = low , 1 = Intermediate , 2 = High
 	bool bHardwareTessellation;
+	bool bGeThread;  // andr36oid option from DavPSP f78c27d5f/093712227/5d8b820ce, off by default (not exact)
 	bool bShaderCache;  // Hidden ini-only setting, useful for debugging shader compile times.
 	bool bUberShaderVertex;
 	bool bUberShaderFragment;
@@ -287,6 +292,7 @@ public:
 
 	// Sound
 	bool bEnableSound;
+	bool bAudioStretch;  // andr36oid option from DavPSP f78c27d5f, off by default: time-stretch audio (SoundTouch) when emulation is slow
 	int iAudioBackend;
 	int iSDLAudioBufferSize;
 
