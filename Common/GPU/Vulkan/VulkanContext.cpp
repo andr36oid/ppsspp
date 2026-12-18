@@ -827,6 +827,9 @@ VkResult VulkanContext::CreateDevice(int physical_device) {
 	allocatorInfo.physicalDevice = physical_devices_[physical_device_];
 	allocatorInfo.device = device_;
 	allocatorInfo.instance = instance_;
+	// DavPSP: 32 MB VMA blocks, small heaps included (ext/vma patched; VMA's own default is heap size / 8 = 128 MB here).
+	// Allocating a 128 MB block took up to 146 ms on the R36S (GTAVC 2x hitches); 32 MB blocks were never added there.
+	allocatorInfo.preferredLargeHeapBlockSize = (VkDeviceSize)32 * 1024 * 1024;
 	VkResult result = vmaCreateAllocator(&allocatorInfo, &allocator_);
 	_assert_(result == VK_SUCCESS);
 	_assert_(allocator_ != VK_NULL_HANDLE);
