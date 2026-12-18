@@ -34,6 +34,7 @@
 #include "Core/MIPS/MIPS.h"
 #include "Core/Reporting.h"
 #include "Core/CoreTiming.h"
+#include "Core/Config.h"
 #include "Core/MemMapHelpers.h"
 
 #include "Core/HLE/sceKernel.h"
@@ -275,14 +276,35 @@ static u32 sceRtcGetTickResolution()
 	return hleLogDebug(Log::sceRtc, 1000000);
 }
 
+// DavPSP: a game polling the clock in a tight loop (same caller, under RTC_SPIN_GAP_CYCLES between one call's return
+// and the next call) only waits in PSP time for a deadline or an event: Dante's Inferno paces its frames this way
+// (~180,000 calls/s). From the RTC_SPIN_STREAK-th such call on, each call first idles to the next CoreTiming event, at
+// most RTC_SPIN_CAP_US, the way the kernel idle thread does, then reads the clock. Events still happen at their times
+// and in order; the value read can be up to the cap later than the plain loop would have seen it.
+static constexpr int RTC_SPIN_CAP_US = 20;
+static constexpr u64 RTC_SPIN_GAP_CYCLES = 3000;
+static constexpr int RTC_SPIN_STREAK = 4;
+static u32 g_rtcSpinLastRa = 0;
+static u64 g_rtcSpinLastTicks = 0;
+static int g_rtcSpinStreak = 0;
+
 static u32 sceRtcGetCurrentTick(u32 tickPtr)
 {
 	VERBOSE_LOG(Log::sceRtc, "sceRtcGetCurrentTick(%08x)", tickPtr);
+
+	const u32 ra = currentMIPS->r[MIPS_REG_RA];
+	const u64 now = CoreTiming::GetTicks();
+	const bool tight = ra == g_rtcSpinLastRa && now >= g_rtcSpinLastTicks && now - g_rtcSpinLastTicks < RTC_SPIN_GAP_CYCLES;
+	g_rtcSpinStreak = tight ? g_rtcSpinStreak + 1 : 0;
+	g_rtcSpinLastRa = ra;
+	if (g_Config.bRtcPollSkip && g_rtcSpinStreak >= RTC_SPIN_STREAK)  // andr36oid option, off by default (not exact)
+		CoreTiming::Idle((int)usToCycles((s64)RTC_SPIN_CAP_US));
 
 	u64 curTick = __RtcGetCurrentTick();
 	if (Memory::IsValidAddress(tickPtr))
 		Memory::Write_U64(curTick, tickPtr);
 	hleEatCycles(300);
+	g_rtcSpinLastTicks = CoreTiming::GetTicks();
 	hleReSchedule("rtc current tick");
 	return hleNoLog(0);
 }
