@@ -274,6 +274,8 @@ protected:
 	}
 
 	bool useHWTransform_ = false;
+	// DavPSP (set by the Vulkan backend only): lines and line strips use hardware transform and line topology.
+	bool allowHwLines_ = false;
 	bool useHWTessellation_ = false;
 	// Used to prevent unnecessary flushing in softgpu.
 	bool flushOnParams_ = true;
