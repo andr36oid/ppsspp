@@ -18,6 +18,7 @@
 #include "Core/ELF/ParamSFO.h"
 #include "Core/System.h"
 #include "Core/HLE/sceCtrl.h"
+#include "Core/HLE/scePower.h"
 #include "Core/MIPS/JitCommon/JitCommon.h"
 #include "Core/RetroAchievements.h"
 #include "GPU/Common/PostShader.h"
@@ -101,10 +102,23 @@ protected:
 	bool gameEnabled_ = true;
 	bool gameRiskyEnabled_ = false;
 	bool cheatEnabled_ = false;
+
+public:
+	// Force 30 FPS: enable the first cheat named like "30 FPS" / "30Hz" for this game.
+	// only: ignore every other cheat. db: multi-game file (cheat.db), exact ID match only.
+	void SetForce30(bool only, bool db) { force30_ = true; only30_ = only; db30_ = db; }
+	bool Force30Found() const { return force30Found_; }
+
+protected:
+	bool force30_ = false;
+	bool only30_ = false;
+	bool db30_ = false;
+	bool force30Found_ = false;
+	bool done_ = false;
 };
 
 bool CheatFileParser::Parse() {
-	for (line_ = 1; fp_ && !feof(fp_); ++line_) {
+	for (line_ = 1; fp_ && !done_ && !feof(fp_); ++line_) {
 		char temp[2048];
 		char *tempLine = fgets(temp, sizeof(temp), fp_);
 		if (!tempLine)
@@ -154,6 +168,18 @@ void CheatFileParser::AddError(const std::string &err) {
 	errors_.push_back(StringFromFormat("Error on line %d: %s", line_, err.c_str()));
 }
 
+static bool IsForce30Name(std::string name) {
+	std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c) { return (char)std::tolower(c); });
+	static const char * const tags[] = { "30 fps", "30fps", "30 hz", "30hz" };
+	for (const char *tag : tags) {
+		size_t pos = name.find(tag);
+		// Skip "130 FPS" and the like.
+		if (pos != std::string::npos && (pos == 0 || !std::isdigit((unsigned char)name[pos - 1])))
+			return true;
+	}
+	return false;
+}
+
 void CheatFileParser::ParseLine(const std::string &line) {
 	switch (line[1]) {
 	case 'S':
@@ -161,12 +187,23 @@ void CheatFileParser::ParseLine(const std::string &line) {
 		Flush();
 		++games_;
 
+		if (db30_) {
+			// cheat.db: only the first exact match counts, then stop reading.
+			if (gameEnabled_ && games_ > 1) {
+				done_ = true;
+				return;
+			}
+			gameEnabled_ = ValidateGameID(line.substr(2));
+			return;
+		}
+
 		if (ValidateGameID(line.substr(2))) {
 			if (gameRiskyEnabled_) {
 				// We found the right one, so let's not use this risky stuff.
 				cheats_.clear();
 				cheatInfo_.clear();
 				gameRiskyEnabled_ = false;
+				force30Found_ = false;
 			}
 			gameEnabled_ = true;
 		} else if (games_ == 1) {
@@ -180,6 +217,7 @@ void CheatFileParser::ParseLine(const std::string &line) {
 				cheats_.clear();
 				cheatInfo_.clear();
 				gameRiskyEnabled_ = false;
+				force30Found_ = false;
 			}
 			gameEnabled_ = false;
 		}
@@ -203,6 +241,15 @@ void CheatFileParser::ParseLine(const std::string &line) {
 			AddError("could not parse cheat name line");
 			cheatEnabled_ = false;
 			return;
+		}
+		if (force30_) {
+			if (gameEnabled_ && !force30Found_ && IsForce30Name(lastCheatInfo_.name)) {
+				// Runs it without touching the _C0 in the file.
+				cheatEnabled_ = true;
+				force30Found_ = true;
+			} else if (only30_) {
+				cheatEnabled_ = false;
+			}
 		}
 		return;
 
@@ -256,6 +303,10 @@ bool CheatFileParser::ValidateGameID(const std::string &gameID) {
 	return validGameID_.empty() || ReplaceAll(TrimString(gameID), "-", "") == validGameID_;
 }
 
+// Settings the cheat list was last parsed with.
+static bool parsedForce30 = false;
+static bool parsedUserCheats = false;
+
 static void __CheatStop() {
 	if (cheatEngine) {
 		delete cheatEngine;
@@ -276,6 +327,8 @@ static void __CheatStart() {
 
 	cheatEngine->ParseCheats();
 	g_Config.bReloadCheats = false;
+	parsedForce30 = g_Config.bForce30FPS;
+	parsedUserCheats = g_Config.bEnableCheats;
 	cheatsEnabled = true;
 }
 
@@ -298,7 +351,7 @@ void __CheatInit() {
 	// Always register the event, want savestates to be compatible whether cheats on or off.
 	CheatEvent = CoreTiming::RegisterEvent("CheatEvent", &hleCheat);
 
-	if (g_Config.bEnableCheats) {
+	if (g_Config.bEnableCheats || g_Config.bForce30FPS) {
 		__CheatStart();
 	}
 
@@ -330,7 +383,7 @@ void __CheatDoState(PointerWrap &p) {
 }
 
 void hleCheat(u64 userdata, int cyclesLate) {
-	bool shouldBeEnabled = !Achievements::HardcoreModeActive() && g_Config.bEnableCheats;
+	bool shouldBeEnabled = !Achievements::HardcoreModeActive() && (g_Config.bEnableCheats || g_Config.bForce30FPS);
 
 	if (cheatsEnabled != shouldBeEnabled) {
 		// Okay, let's move to the desired state, then.
@@ -369,8 +422,11 @@ void hleCheat(u64 userdata, int cyclesLate) {
 	if (!cheatEngine || !cheatsEnabled)
 		return;
 
-	if (g_Config.bReloadCheats) { //Checks if the "reload cheats" button has been pressed.
+	// Reload on the "reload cheats" button, or when either setting was toggled in-game.
+	if (g_Config.bReloadCheats || parsedForce30 != g_Config.bForce30FPS || parsedUserCheats != g_Config.bEnableCheats) {
 		cheatEngine->ParseCheats();
+		parsedForce30 = g_Config.bForce30FPS;
+		parsedUserCheats = g_Config.bEnableCheats;
 		g_Config.bReloadCheats = false;
 	}
 	cheatEngine->Run();
@@ -402,11 +458,33 @@ Path CWCheatEngine::CheatFilename() {
 
 void CWCheatEngine::ParseCheats() {
 	CheatFileParser parser(filename_, gameID_);
+	bool force30 = g_Config.bForce30FPS;
+	if (force30 && Force30ByCpuClock()) {
+		// The game's own 30 FPS mode (CPU clock) does it: no 30 FPS cheat, and no cheats at all if cheats are off.
+		if (!g_Config.bEnableCheats) {
+			cheats_.clear();
+			return;
+		}
+		force30 = false;
+	}
+	if (force30) {
+		// With cheats off, the 30 FPS cheat is the only one allowed to run.
+		parser.SetForce30(!g_Config.bEnableCheats, false);
+	}
 
 	parser.Parse();
 	// TODO: Report errors.
 
 	cheats_ = parser.GetCheats();
+
+	if (force30 && !gameID_.empty() && !parser.Force30Found()) {
+		// Not in the game's own ini: take it straight from cheat.db, nothing is written.
+		CheatFileParser db(GetSysDirectory(DIRECTORY_CHEATS) / "cheat.db", gameID_);
+		db.SetForce30(true, true);
+		db.Parse();
+		const std::vector<CheatCode> dbCheats = db.GetCheats();
+		cheats_.insert(cheats_.end(), dbCheats.begin(), dbCheats.end());
+	}
 }
 
 u32 CWCheatEngine::GetAddress(u32 value) {
