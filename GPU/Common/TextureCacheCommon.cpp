@@ -495,7 +495,8 @@ TexCacheEntry *TextureCacheCommon::SetTexture() {
 		bool rehash = entry->GetHashStatus() == TexCacheEntry::STATUS_UNRELIABLE;
 
 		// First let's see if another texture with the same address had a hashfail.
-		if (entry->status & TexCacheEntry::STATUS_CLUT_RECHECK) {
+		const bool clutRecheck = (entry->status & TexCacheEntry::STATUS_CLUT_RECHECK) != 0;
+		if (clutRecheck) {
 			// Always rehash in this case, if one changed the rest all probably did.
 			rehash = true;
 			entry->status &= ~TexCacheEntry::STATUS_CLUT_RECHECK;
@@ -593,6 +594,17 @@ TexCacheEntry *TextureCacheCommon::SetTexture() {
 			gstate_c.SetTextureIsArray(false);
 			gstate_c.SetTextureIsBGRA((entry->status & TexCacheEntry::STATUS_BGRA) != 0);
 			gstate_c.SetTextureIsFramebuffer(false);
+
+			// DavPSP: an unreliable texture is hashed at most once per frame, unless memory under it
+			// was invalidated since (STATUS_HASH_DIRTY) or a CLUT sibling failed its hash. Videos are always hashed.
+			// andr36oid: only with TextureHashOncePerFrame (off by default): a texture written by the CPU between two
+			// draws of one frame without an invalidation keeps its first contents for the rest of the frame.
+			if (g_Config.bTextureHashOncePerFrame && rehash && entry->GetHashStatus() == TexCacheEntry::STATUS_UNRELIABLE && !clutRecheck &&
+				(entry->status & (TexCacheEntry::STATUS_HASH_DIRTY | TexCacheEntry::STATUS_VIDEO)) == 0 &&
+				entry->lastHashFrame == (int)gpuStats.numFlips && entry->hashGeneration == hashGeneration_ &&
+				entry->bufw == bufw && !IsVideo(entry->addr)) {
+				rehash = false;
+			}
 
 			if (rehash) {
 				// Update in case any of these changed.
@@ -2150,6 +2162,9 @@ void TextureCacheCommon::ApplyTexture(bool doBind) {
 			int h = gstate.getTextureHeight(0);
 			bool swizzled = gstate.isTextureSwizzled();
 			entry->fullhash = QuickTexHash(replacer_, entry->addr, entry->bufw, w, h, swizzled, GETextureFormat(entry->format), entry);
+			entry->lastHashFrame = gpuStats.numFlips;
+			entry->hashGeneration = hashGeneration_;
+			entry->status &= ~TexCacheEntry::STATUS_HASH_DIRTY;
 
 			// TODO: Here we could check the secondary cache; maybe the texture is in there?
 			// We would need to abort the build if so.
@@ -2587,6 +2602,9 @@ bool TextureCacheCommon::CheckFullHash(TexCacheEntry *entry, bool &doDelete) {
 		PROFILE_THIS_SCOPE("texhash");
 		fullhash = QuickTexHash(replacer_, entry->addr, entry->bufw, w, h, swizzled, GETextureFormat(entry->format), entry);
 	}
+	entry->lastHashFrame = gpuStats.numFlips;
+	entry->hashGeneration = hashGeneration_;
+	entry->status &= ~TexCacheEntry::STATUS_HASH_DIRTY;
 
 	if (fullhash == entry->fullhash) {
 		if (g_Config.bTextureBackoffCache && !isVideo) {
@@ -2676,8 +2694,22 @@ void TextureCacheCommon::Invalidate(u32 addr, int size, GPUInvalidationType type
 		}
 	}
 
-	// If we're hashing every use, without backoff, then this isn't needed.
+	// If we're hashing every use, without backoff, only mark the textures under the write so the
+	// once-per-frame hash skip in SetTexture rehashes them (DavPSP).
 	if (!g_Config.bTextureBackoffCache && type != GPU_INVALIDATE_FORCE) {
+		if (g_Config.bTextureHashOncePerFrame) {
+			const u64 dirtyStartKey = (u64)(addr - LARGEST_TEXTURE_SIZE) << 32;
+			u64 dirtyEndKey = (u64)(addr + size + LARGEST_TEXTURE_SIZE) << 32;
+			if (dirtyEndKey < dirtyStartKey) {
+				dirtyEndKey = (u64)-1;
+			}
+			for (TexCache::iterator iter = cache_.lower_bound(dirtyStartKey), end = cache_.upper_bound(dirtyEndKey); iter != end; ++iter) {
+				TexCacheEntry *entry = iter->second.get();
+				if (addr < entry->addr + entry->SizeInRAM() && addr_end > entry->addr) {
+					entry->status |= TexCacheEntry::STATUS_HASH_DIRTY;
+				}
+			}
+		}
 		return;
 	}
 
@@ -2723,8 +2755,11 @@ void TextureCacheCommon::Invalidate(u32 addr, int size, GPUInvalidationType type
 }
 
 void TextureCacheCommon::InvalidateAll(GPUInvalidationType /*unused*/) {
-	// If we're hashing every use, without backoff, then this isn't needed.
+	// If we're hashing every use, without backoff, invalidate every texture's once-per-frame hash skip
+	// in O(1): textures hashed under an older generation are rehashed on their next use (DavPSP).
 	if (!g_Config.bTextureBackoffCache) {
+		if (g_Config.bTextureHashOncePerFrame)
+			hashGeneration_++;
 		return;
 	}
 
