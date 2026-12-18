@@ -573,6 +573,7 @@ static void NotifyUserIfSlow() {
 }
 
 void __DisplayFlip(int cyclesLate) {
+	GeWorker::Barrier("__DisplayFlip");  // DavPSP GE thread
 	_dbg_assert_(gpu);
 
 	__DisplaySetFramerate();

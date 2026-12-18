@@ -37,6 +37,7 @@
 #include "Core/MIPS/MIPSDebugInterface.h"
 #include "Core/Core.h"
 #include "Core/CoreTiming.h"
+#include "GPU/GeWorker.h"
 #include "Core/MemMapHelpers.h"
 #include "Core/MIPS/JitCommon/JitCommon.h"
 #include "Core/Reporting.h"
@@ -1027,6 +1028,15 @@ void __KernelIdle()
 	// Don't skip 0xDEADBEEF here, this is called directly bypassing CallSyscall().
 	// That means the hle flag would stick around until the next call.
 
+	// DavPSP GE thread: run pending GE work first, so the interrupts it raises are scheduled before idle skips time to
+	// the next event (Crisis Core ran at 11 fps instead of 30 without this).
+	if (GeWorker::Enabled()) {
+		int drains = 0;
+		while ((GeWorker::IsBusy() || GeWorker::HasDeferred()) && drains < 64) {
+			GeWorker::Barrier("idle");
+			drains++;
+		}
+	}
 	CoreTiming::Idle();
 	// We Advance within __KernelReSchedule(), so anything that has now happened after idle
 	// will be triggered properly upon reschedule.

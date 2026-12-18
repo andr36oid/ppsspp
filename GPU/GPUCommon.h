@@ -14,6 +14,7 @@
 #include "GPU/GPUState.h"
 #include "GPU/Debugger/Record.h"
 #include "GPU/Debugger/Breakpoints.h"
+#include "GPU/GeWorker.h"
 #include "GPU/Common/ShaderCommon.h"
 #include "GPU/Common/GPUDebugInterface.h"
 #include "GPU/GPUDefinitions.h"
@@ -232,6 +233,7 @@ public:
 	void InterruptEnd(int listid);
 	void SyncEnd(GPUSyncType waitType, int listid, bool wokeThreads);
 	void EnableInterrupts(bool enable) {
+		GeWorker::Barrier("EnableInterrupts");  // DavPSP GE thread
 		interruptsEnabled_ = enable;
 	}
 
@@ -247,6 +249,8 @@ public:
 	virtual void PreExecuteOp(u32 op, u32 diff) {}
 
 	DLResult ProcessDLQueue();
+	// DavPSP: the display list processing itself. ProcessDLQueue runs it here, or posts it to the GE thread (GPU/GeWorker.h).
+	DLResult ProcessDLQueueImpl(u64 ticks);
 
 	u32 UpdateStall(int listid, u32 newstall, bool *runList);
 	u32 EnqueueList(u32 listpc, u32 stall, int subIntrBase, PSPPointer<PspGeListArgs> args, bool head, bool *runList);
@@ -359,6 +363,7 @@ public:
 	void SetCmdValue(u32 op) override;
 
 	DisplayList* getList(int listid) {
+		GeWorker::Barrier("getList");  // DavPSP GE thread
 		return &dls[listid];
 	}
 
@@ -370,6 +375,7 @@ public:
 	}
 
 	s64 GetListTicks(int listid) const {
+		GeWorker::Barrier("GetListTicks");  // DavPSP GE thread
 		if (listid >= 0 && listid < DisplayListMaxCount) {
 			return dls[listid].waitUntilTicks;
 		}
@@ -499,6 +505,11 @@ protected:
 	int cyclesExecuted;
 
 	bool resumingFromDebugBreak_ = false;
+	// DavPSP GE thread: the next ProcessDLQueue continues a list after a small sceGeListUpdateStallAddr release and
+	// runs on the emulation thread (set in UpdateStall).
+	bool runStallInline_ = false;
+	// DavPSP GE thread: each list's last stall address, to size the segment an update releases.
+	u32 lastStall_[DisplayListMaxCount]{};
 	bool dumpNextFrame_ = false;
 	bool dumpThisFrame_ = false;
 	bool useFastRunLoop_ = false;
