@@ -473,6 +473,7 @@ TexCacheEntry *TextureCacheCommon::SetTexture() {
 
 	if (entryIter != cache_.end()) {
 		entry = entryIter->second.get();
+		SyncInvalidateAll(entry);
 
 		// Validate the texture still matches the cache entry.
 		bool match = entry->Matches(dim, texFormat, maxLevel);
@@ -656,6 +657,7 @@ TexCacheEntry *TextureCacheCommon::SetTexture() {
 	if (!entry) {
 		VERBOSE_LOG(Log::G3D, "No texture in cache for %08x, decoding...", texaddr);
 		entry = new TexCacheEntry{};
+		entry->invalidateAllGen = invalidateAllGen_;
 		cache_[cachekey].reset(entry);
 
 		if (PPGeIsFontTextureAddress(texaddr)) {
@@ -2143,6 +2145,8 @@ void TextureCacheCommon::ApplyTexture(bool doBind) {
 	}
 
 	nextTexture_ = nullptr;
+	// andr36oid: an InvalidateAll may have come between SetTexture and this (entry is in cache_ here).
+	SyncInvalidateAll(entry);
 
 	UpdateMaxSeenV(entry, gstate.isModeThrough());
 
@@ -2727,6 +2731,7 @@ void TextureCacheCommon::Invalidate(u32 addr, int size, GPUInvalidationType type
 
 		// Quick check for overlap. Yes the check is right.
 		if (addr < texEnd && addr_end > texAddr) {
+			SyncInvalidateAll(entry.get());
 			if (entry->GetHashStatus() == TexCacheEntry::STATUS_RELIABLE) {
 				entry->SetHashStatus(TexCacheEntry::STATUS_HASHING);
 			}
@@ -2768,12 +2773,8 @@ void TextureCacheCommon::InvalidateAll(GPUInvalidationType /*unused*/) {
 	}
 	timesInvalidatedAllThisFrame_++;
 
-	for (TexCache::iterator iter = cache_.begin(), end = cache_.end(); iter != end; ++iter) {
-		if (iter->second->GetHashStatus() == TexCacheEntry::STATUS_RELIABLE) {
-			iter->second->SetHashStatus(TexCacheEntry::STATUS_HASHING);
-		}
-		iter->second->invalidHint++;
-	}
+	// andr36oid: applied lazily, see SyncInvalidateAll.
+	invalidateAllGen_++;
 }
 
 void TextureCacheCommon::ClearNextFrame() {

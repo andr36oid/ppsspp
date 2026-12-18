@@ -195,6 +195,8 @@ struct TexCacheEntry {
 	void *textureView;  // Used by D3D11 only for the shader resource view.
 #endif
 	int invalidHint;
+	// andr36oid: TextureCacheCommon::invalidateAllGen_ when InvalidateAll was last applied to this entry (lazily).
+	u32 invalidateAllGen;
 	int lastFrame;
 	int numFrames;
 	int numInvalidated;
@@ -516,6 +518,19 @@ protected:
 	int decimationCounter_;
 	int texelsScaledThisFrame_ = 0;
 	int timesInvalidatedAllThisFrame_ = 0;
+	// andr36oid: InvalidateAll (lazy caching on) no longer walks the whole cache. It counts, and an entry of cache_
+	// catches up when it is next looked at: exactly what the walks would have done to it (RELIABLE -> HASHING once,
+	// invalidHint += number of walks it missed). Entries archived in secondCache_ are never walked, as before.
+	u32 invalidateAllGen_ = 0;
+	inline void SyncInvalidateAll(TexCacheEntry *entry) {
+		const u32 missed = invalidateAllGen_ - entry->invalidateAllGen;
+		if (missed != 0) {
+			if (entry->GetHashStatus() == TexCacheEntry::STATUS_RELIABLE)
+				entry->SetHashStatus(TexCacheEntry::STATUS_HASHING);
+			entry->invalidHint += (int)missed;
+			entry->invalidateAllGen = invalidateAllGen_;
+		}
+	}
 	double replacementTimeThisFrame_ = 0;
 	// Recomputed once per frame. Depends FPS and soon also config.
 	double replacementFrameBudgetSeconds_ = 0.5 / 60.0;
