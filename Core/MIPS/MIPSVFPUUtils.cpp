@@ -1061,7 +1061,7 @@ static inline uint32_t vfpu_sin_fixed(uint32_t arg) {
 	return v;
 }
 
-float vfpu_sin(float x) {
+static float vfpu_sin_uncached(float x) {
 	static bool loaded =
 		LOAD_TABLE(vfpu_sin_lut8192,              4100)&&
 		LOAD_TABLE(vfpu_sin_lut_delta,          262144)&&
@@ -1100,7 +1100,7 @@ float vfpu_sin(float x) {
 	return (sign ? -1.0f : +1.0f) * float(int32_t(ret)) * 3.7252903e-09f; // 0x1p-28f
 }
 
-float vfpu_cos(float x) {
+static float vfpu_cos_uncached(float x) {
 	static bool loaded =
 		LOAD_TABLE(vfpu_sin_lut8192,              4100)&&
 		LOAD_TABLE(vfpu_sin_lut_delta,          262144)&&
@@ -1141,6 +1141,52 @@ float vfpu_cos(float x) {
 	}
 	uint32_t ret = vfpu_sin_fixed(0x00800000u - significand);
 	return (sign ? -1.0f : +1.0f) * float(int32_t(ret)) * 3.7252903e-09f; // 0x1p-28f
+}
+
+// andr36oid: vfpu_sin/vfpu_cos are pure functions of the input bits (tables, integer math; the result has at most
+// 23 significant bits, so the final float conversion is exact under any FPCR rounding mode). Games call them with
+// the same angles over and over, so a small direct-mapped memo in front of the table lookups (several cache misses
+// in 580 KB of tables per call) returns the same bits faster. Entry = input bits << 32 | result bits, one 64-bit
+// load/store, so a reader on another thread can never see a key with another key's result.
+template <float (*F)(float)>
+struct VfpuMemo {
+	static constexpr int BITS = 9;
+	uint64_t entries[1 << BITS];
+	VfpuMemo() {
+		// Every slot starts as a valid entry (input 0 and its real result), so no separate valid flag is needed.
+		const float r0 = F(0.0f);
+		uint32_t rb;
+		memcpy(&rb, &r0, sizeof(rb));
+		for (auto &e : entries)
+			e = (uint64_t)rb;
+	}
+	inline float Get(float x) {
+		uint32_t xb;
+		memcpy(&xb, &x, sizeof(xb));
+		const uint32_t slot = (xb * 0x9E3779B1u) >> (32 - BITS);
+		const uint64_t e = __atomic_load_n(&entries[slot], __ATOMIC_RELAXED);
+		uint32_t rb;
+		if ((uint32_t)(e >> 32) == xb) {
+			rb = (uint32_t)e;
+		} else {
+			const float r = F(x);
+			memcpy(&rb, &r, sizeof(rb));
+			__atomic_store_n(&entries[slot], ((uint64_t)xb << 32) | rb, __ATOMIC_RELAXED);
+		}
+		float y;
+		memcpy(&y, &rb, sizeof(y));
+		return y;
+	}
+};
+
+float vfpu_sin(float x) {
+	static VfpuMemo<vfpu_sin_uncached> memo;
+	return memo.Get(x);
+}
+
+float vfpu_cos(float x) {
+	static VfpuMemo<vfpu_cos_uncached> memo;
+	return memo.Get(x);
 }
 
 void vfpu_sincos(float a, float &s, float &c) {
