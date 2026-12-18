@@ -17,6 +17,8 @@
 
 #include <algorithm>
 
+#include "ppsspp_config.h"
+#include "Common/Math/SIMDHeaders.h"  // andr36oid: NEON in MixScaledInto
 #include "Common/Profiler/Profiler.h"
 
 #include "Common/Serialize/SerializeFuncs.h"
@@ -430,6 +432,8 @@ void SasInstance::ClearGrainSize() {
 	sendBuffer = nullptr;
 	sendBufferDownsampled = nullptr;
 	sendBufferProcessed = nullptr;
+	delete[] mixScaled_;  // andr36oid
+	mixScaled_ = nullptr;
 }
 
 void SasInstance::SetGrainSize(int newGrainSize) {
@@ -449,6 +453,10 @@ void SasInstance::SetGrainSize(int newGrainSize) {
 	memset(sendBuffer, 0, sizeof(int) * grainSize * 2);
 	memset(sendBufferDownsampled, 0, sizeof(s16) * grainSize);
 	memset(sendBufferProcessed, 0, sizeof(s16) * grainSize * 2);
+	// andr36oid: MixVoice's scratch (scratch only, not part of the state). Allocated last, so a size the
+	// allocations above reject still fails the same way.
+	delete[] mixScaled_;
+	mixScaled_ = new int[grainSize]();
 }
 
 int SasInstance::EstimateMixUs() {
@@ -522,6 +530,28 @@ bool SasVoice::HaveSamplesEnded() const {
 
 	default:
 		return false;
+	}
+}
+
+// andr36oid: out[i * 2] += (s[i] * volL) >> 12, out[i * 2 + 1] += (s[i] * volR) >> 12 for i in [start, grainSize),
+// with s = mixScaled_. Lane-wise the same 32-bit multiply, arithmetic shift and wrapping add as the scalar code.
+void SasInstance::MixScaledInto(int *out, int start, int volL, int volR) {
+	int i = start;
+#if PPSSPP_ARCH(ARM_NEON)
+	const int32x4_t vl = vdupq_n_s32(volL);
+	const int32x4_t vr = vdupq_n_s32(volR);
+	for (; i + 4 <= grainSize; i += 4) {
+		const int32x4_t s = vld1q_s32(&mixScaled_[i]);
+		int32x4x2_t m = vld2q_s32(&out[i * 2]);
+		m.val[0] = vaddq_s32(m.val[0], vshrq_n_s32(vmulq_s32(s, vl), 12));
+		m.val[1] = vaddq_s32(m.val[1], vshrq_n_s32(vmulq_s32(s, vr), 12));
+		vst2q_s32(&out[i * 2], m);
+	}
+#endif
+	for (; i < grainSize; i++) {
+		const int sample = mixScaled_[i];
+		out[i * 2] += (sample * volL) >> 12;
+		out[i * 2 + 1] += (sample * volR) >> 12;
 	}
 }
 
@@ -599,14 +629,18 @@ void SasInstance::MixVoice(SasVoice &voice) {
 			// Again, we round up by adding (1 << 14) first (*after* multiplying.)
 			sample = ((sample * envelopeValue) + (1 << 14)) >> 15;
 
-			// We mix into this 32-bit temp buffer and clip in a second loop
-			// Ideally, the shift right should be there too but for now I'm concerned about
-			// not overflowing.
-			mixBuffer[i * 2] += (sample * voice.volumeLeft) >> 12;
-			mixBuffer[i * 2 + 1] += (sample * voice.volumeRight) >> 12;
-			sendBuffer[i * 2] += sample * voice.effectLeft >> 12;
-			sendBuffer[i * 2 + 1] += sample * voice.effectRight >> 12;
+			// andr36oid: the volume scaling and mixing below moved to a second pass (same integer operations per
+			// sample, so the same results); this pass keeps the serial part (resampling and the envelope walk).
+			mixScaled_[i] = sample;
 		}
+
+		// We mix into this 32-bit temp buffer and clip in a second loop
+		// Ideally, the shift right should be there too but for now I'm concerned about
+		// not overflowing.
+		MixScaledInto(mixBuffer, delay, voice.volumeLeft, voice.volumeRight);
+		// sample * 0 >> 12 is 0: a voice with no effect send leaves sendBuffer as it is.
+		if (voice.effectLeft != 0 || voice.effectRight != 0)
+			MixScaledInto(sendBuffer, delay, voice.effectLeft, voice.effectRight);
 
 		voice.resampleHist[0] = mixTemp_[tempPos - 2];
 		voice.resampleHist[1] = mixTemp_[tempPos - 1];
