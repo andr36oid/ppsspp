@@ -670,17 +670,45 @@ size_t FormatMemWriteTagAt(char *buf, size_t sz, const char *prefix, uint32_t st
 	return FormatMemWriteTagAtNoFlush(buf, sz, prefix, start, size);
 }
 
+// andr36oid: the same bytes and return value as snprintf(buf, sz, "%s%s", a, b), without the printf machinery
+// (this runs for every tracked copy, mostly on the FlushMemInfo thread).
+static size_t ConcatTag(char *buf, size_t sz, const char *a, const char *b) {
+	const size_t la = strlen(a);
+	const size_t lb = strlen(b);
+	if (sz != 0) {
+		const size_t n = std::min(la, sz - 1);
+		memcpy(buf, a, n);
+		const size_t m = std::min(lb, sz - 1 - n);
+		memcpy(buf + n, b, m);
+		buf[n + m] = '\0';
+	}
+	return la + lb;
+}
+
+// andr36oid: the same bytes and return value as snprintf(buf, sz, "%s%08x_size_%08x", prefix, start, size).
+static size_t FormatTagFallback(char *buf, size_t sz, const char *prefix, uint32_t start, uint32_t size) {
+	static const char hexDigits[] = "0123456789abcdef";
+	char tail[8 + 6 + 8 + 1];
+	for (int i = 0; i < 8; i++)
+		tail[i] = hexDigits[(start >> (28 - 4 * i)) & 0xF];
+	memcpy(tail + 8, "_size_", 6);
+	for (int i = 0; i < 8; i++)
+		tail[14 + i] = hexDigits[(size >> (28 - 4 * i)) & 0xF];
+	tail[22] = '\0';
+	return ConcatTag(buf, sz, prefix, tail);
+}
+
 size_t FormatMemWriteTagAtNoFlush(char *buf, size_t sz, const char *prefix, uint32_t start, uint32_t size) {
 	const char *tag = FindWriteTagByFlag(MemBlockFlags::WRITE, start, size, false);
 	if (tag && strcmp(tag, "MemInit") != 0) {
-		return snprintf(buf, sz, "%s%s", prefix, tag);
+		return ConcatTag(buf, sz, prefix, tag);
 	}
 	// Fall back to alloc and texture, especially for VRAM.  We prefer write above.
 	tag = FindWriteTagByFlag(MemBlockFlags::ALLOC | MemBlockFlags::TEXTURE, start, size, false);
 	if (tag) {
-		return snprintf(buf, sz, "%s%s", prefix, tag);
+		return ConcatTag(buf, sz, prefix, tag);
 	}
-	return snprintf(buf, sz, "%s%08x_size_%08x", prefix, start, size);
+	return FormatTagFallback(buf, sz, prefix, start, size);
 }
 
 static void FlushMemInfoThread() {
