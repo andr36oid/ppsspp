@@ -1891,12 +1891,33 @@ static uint32_t vfpu_cos_bits(uint32_t bits) {
 	return vfpu_cos_from_reduced(angle, odd);
 }
 
+// Keep the 2.0 integer evaluator intact, including signed zeros and signaling NaNs.
+// Each cache slot is a complete input/output pair. A miss computes the original result.
+template <uint32_t (*F)(uint32_t)>
+static inline uint32_t CachedVfpuTrig(uint32_t bits) {
+	struct Cache {
+		uint64_t entries[512];
+		Cache() {
+			for (auto &entry : entries)
+				entry = F(0);
+		}
+	};
+	static Cache cache;
+	auto &slot = cache.entries[(bits * 0x9E3779B1u) >> 23];
+	uint64_t entry = __atomic_load_n(&slot, __ATOMIC_RELAXED);
+	if (uint32_t(entry >> 32) == bits)
+		return uint32_t(entry);
+	const uint32_t result = F(bits);
+	__atomic_store_n(&slot, (uint64_t(bits) << 32) | result, __ATOMIC_RELAXED);
+	return result;
+}
+
 float vfpu_sin(float x) {
-	return vfpu_float_from_bits(vfpu_sin_bits(vfpu_bits_from_float(x)));
+	return vfpu_float_from_bits(CachedVfpuTrig<vfpu_sin_bits>(vfpu_bits_from_float(x)));
 }
 
 float vfpu_cos(float x) {
-	return vfpu_float_from_bits(vfpu_cos_bits(vfpu_bits_from_float(x)));
+	return vfpu_float_from_bits(CachedVfpuTrig<vfpu_cos_bits>(vfpu_bits_from_float(x)));
 }
 
 // Reduces the angle once for both.
