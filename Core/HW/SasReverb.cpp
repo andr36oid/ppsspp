@@ -255,8 +255,14 @@ void SasReverb::ProcessReverb(int16_t *output, const int16_t *input, size_t inpu
 		b[d.mLDIFF] = clamp_s16(Lin + (b[d.dRDIFF] * d.vWALL >> 15) - (b[d.mLDIFF - 1]*d.vIIR >> 15) + b[d.mLDIFF - 1]); // R - to - L
 		b[d.mRDIFF] = clamp_s16(Rin + (b[d.dLDIFF] * d.vWALL >> 15) - (b[d.mRDIFF - 1]*d.vIIR >> 15) + b[d.mRDIFF - 1]); // L - to - R
 		// ___Early Echo(Comb Filter, with input from buffer)__________________________
-		int32_t Lout = ((d.vCOMB1*b[d.mLCOMB1] + d.vCOMB2*b[d.mLCOMB2] + d.vCOMB3*b[d.mLCOMB3] + d.vCOMB4*b[d.mLCOMB4]) >> 15);
-		int32_t Rout = ((d.vCOMB1*b[d.mRCOMB1] + d.vCOMB2*b[d.mRCOMB2] + d.vCOMB3*b[d.mRCOMB3] + d.vCOMB4*b[d.mRCOMB4]) >> 15);
+		// Each signed 16 x 16 product fits. Add modulo 2^32 to preserve the existing mix,
+		// then sign-extend the high 17 bits (arithmetic shift by 15).
+		auto comb = [&](int tap1, int tap2, int tap3, int tap4) {
+			uint32_t sum = uint32_t(d.vCOMB1 * b[tap1]) + d.vCOMB2 * b[tap2] + d.vCOMB3 * b[tap3] + d.vCOMB4 * b[tap4];
+			return int32_t((sum >> 15) ^ 0x10000u) - 0x10000;
+		};
+		int32_t Lout = comb(d.mLCOMB1, d.mLCOMB2, d.mLCOMB3, d.mLCOMB4);
+		int32_t Rout = comb(d.mRCOMB1, d.mRCOMB2, d.mRCOMB3, d.mRCOMB4);
 		// ___Late Reverb APF1(All Pass Filter 1, with input from COMB)________________
 		b[d.mLAPF1] = clamp_s16(Lout - (d.vAPF1*b[(d.mLAPF1 - d.dAPF1)] >> 15));
 		Lout = b[(d.mLAPF1 - d.dAPF1)] + (b[d.mLAPF1] * d.vAPF1 >> 15);
