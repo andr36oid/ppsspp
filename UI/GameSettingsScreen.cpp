@@ -461,6 +461,20 @@ void GameSettingsScreen::CreateGraphicsSettings(UI::ViewGroup *graphicsSettings)
 		return UI::EVENT_CONTINUE;
 	});
 
+	graphicsSettings->Add(new ItemHeader(gr->T("Speed hacks (DavPSP)")));
+	graphicsSettings->Add(new CheckBox(&g_Config.bVulkanHardwareLines, gr->T("Vulkan hardware lines"),
+		gr->T("GPU draws thin lines differently. Restart game.")));
+	graphicsSettings->Add(new CheckBox(&g_Config.bTextureHashOncePerFrame, gr->T("Check textures once per frame"),
+		gr->T("May miss changes with lazy caching off.")));
+	graphicsSettings->Add(new CheckBox(&g_Config.bRtcPollSkip, gr->T("Skip clock polling"),
+		gr->T("May change game timing.")));
+	graphicsSettings->Add(new CheckBox(&g_Config.bGeThread, gr->T("GPU thread"),
+		gr->T("Vulkan only. May glitch or slow down. Restart game.")));
+	graphicsSettings->Add(new CheckBox(&g_Config.bAudioStretch, gr->T("Stretch audio"),
+		gr->T("Smooths slow audio. Adds latency. Global.")));
+	graphicsSettings->Add(new CheckBox(&g_Config.bForce30FPS, gr->T("Force 30 FPS"),
+		gr->T("May slow game logic. Restart game.")));
+
 	graphicsSettings->Add(new ItemHeader(gr->T("Performance")));
 	CheckBox *frameDuplication = graphicsSettings->Add(new CheckBox(&g_Config.bRenderDuplicateFrames, gr->T("Render duplicate frames to 60hz")));
 	frameDuplication->OnClick.Add([=](EventParams &e) {

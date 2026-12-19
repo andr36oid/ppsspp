@@ -797,7 +797,15 @@ void CheckBox::Draw(UIContext &dc) {
 	// Padding right of the checkbox image too.
 	const float availWidth = bounds_.w - paddingX * 2 - imageW - paddingX;
 
-	if (!text_.empty()) {
+	if (!smallText_.empty()) {
+		const float titleH = bounds_.h * 0.55f;
+		Bounds title(bounds_.x + paddingX, bounds_.y, availWidth, titleH);
+		Bounds note(title.x, title.y + titleH, availWidth, bounds_.h - titleH);
+		dc.DrawTextRectSqueeze(text_, title, style.fgColor, ALIGN_VCENTER);
+		dc.SetFontStyle(dc.theme->uiFontSmall);
+		dc.DrawTextRectSqueeze(smallText_, note, style.fgColor, ALIGN_VCENTER);
+		dc.SetFontStyle(dc.theme->uiFont);
+	} else if (!text_.empty()) {
 		Bounds textBounds(bounds_.x + paddingX, bounds_.y, availWidth, bounds_.h);
 		dc.DrawTextRectSqueeze(text_, textBounds, style.fgColor, ALIGN_VCENTER | FLAG_WRAP_TEXT);
 	}

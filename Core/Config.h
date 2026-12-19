@@ -175,7 +175,7 @@ public:
 	bool bHardwareTransform; // only used in the GLES backend
 	bool bSoftwareSkinning;
 	bool bForce30FPS;  // andr36oid option from DavPSP ff987ef76/abd40859d, off by default (not exact: 30 fps cheats, flip delay)
-	bool bVulkanHardwareLines;  // andr36oid option from DavPSP 093712227, off by default (not exact)
+	bool bVulkanHardwareLines;  // andr36oid option from DavPSP 093712227, on by default (not exact)
 	bool bVendorBugChecksEnabled;
 	bool bUseGeometryShader;
 
