@@ -319,6 +319,7 @@ public:
 
 	void Mix(u32 outAddr, u32 inAddr, int leftVol, int rightVol, bool mute);
 	void MixVoice(SasVoice &voice);
+	void MixScaledInto(int *out, int start, int volL, int volR);  // andr36oid
 
 	// Applies reverb to send buffer, according to waveformEffect.
 	void ApplyWaveformEffect();
@@ -337,6 +338,10 @@ private:
 	SasReverb reverb_;
 	int grainSize = 0;
 	int16_t mixTemp_[PSP_SAS_MAX_GRAIN * 4 + 2 + 16];  // some extra margin for very high pitches.
+	// andr36oid: enveloped samples of the voice being mixed (MixVoice pass 1), accumulated in pass 2.
+	// grainSize entries, allocated with the other grain buffers (sceSasSetGrain and save states can set grains
+	// above PSP_SAS_MAX_GRAIN).
+	int *mixScaled_ = nullptr;
 };
 
 const char *ADSRCurveModeAsString(SasADSRCurveMode mode);
