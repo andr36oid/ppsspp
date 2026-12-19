@@ -51,10 +51,8 @@ protected:
 
 private:
 	UI::EventReturn OnCheckBox(int index);
-	bool ImportCheats(const Path &cheatFile);
 
 	enum { INDEX_ALL = -1 };
-	bool HasCheatWithName(const std::string &name);
 	bool RebuildCheatFile(int index);
 
 	UI::ScrollView *rightScroll_ = nullptr;

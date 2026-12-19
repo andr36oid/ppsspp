@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <memory>
+#include <set>
 #include "Common/File/VFS/VFS.h"
 
 #include "Common/Data/Text/I18n.h"
@@ -340,6 +341,7 @@ static void __CheatStart() {
 	std::string realGameID = g_paramSFO.GetValueString("DISC_ID");
 	if (!realGameID.empty()) {
 		cheatEngine->CreateCheatFile();
+		cheatEngine->ImportFromDatabase(true);
 	}
 
 	cheatEngine->ParseCheats();
@@ -529,6 +531,57 @@ static std::vector<std::string> DatabaseEntry(const std::string &id, const Path 
 	return {};
 }
 
+int CWCheatEngine::ImportFromDatabase(bool onlyIfEmpty, const Path &selected) {
+	std::string ini;
+	if (gameID_.size() != 9 || !File::ReadTextFileToString(filename_, &ini))
+		return 0;
+	if (ini.compare(0, 3, "\xEF\xBB\xBF") == 0)
+		ini.erase(0, 3);
+	bool hasTitle = false;
+	std::set<std::string> existing;
+	std::istringstream input(ini);
+	for (std::string line; std::getline(input, line); ) {
+		line = TrimString(line);
+		if (line.compare(0, 2, "_S") == 0)
+			hasTitle = true;
+		if (line.compare(0, 2, "_C") == 0) {
+			if (onlyIfEmpty)
+				return 0;
+			if (line.size() >= 5)
+				existing.insert(line.substr(4));
+		}
+	}
+
+	std::string append;
+	bool include = false;
+	int count = 0;
+	for (std::string line : DatabaseEntry(gameID_, selected)) {
+		const auto tag = line.substr(0, 2);
+		if (tag == "_S" || tag == "_G") {
+			if (!hasTitle)
+				append += "\n" + line;
+			continue;
+		}
+		if (tag == "_C") {
+			include = existing.count(TrimString(line.substr(4))) == 0;
+			if (include) {
+				line[2] = '0';  // Even an enabled user DB entry must arrive switched off.
+				++count;
+			}
+		}
+		if ((include && (tag == "_C" || tag == "_L")) ||
+			((include || onlyIfEmpty) && (line[0] == '/' || line[0] == '#')))
+			append += "\n" + line;
+	}
+	if (!count)
+		return 0;
+	FILE *out = File::OpenCFile(filename_, "at");
+	if (!out)
+		return 0;
+	bool ok = fwrite(append.data(), 1, append.size(), out) == append.size();
+	return fclose(out) == 0 && ok ? count : 0;
+}
+
 // Match actual switches, not the database's descriptive rows or revert codes.
 static bool IsUnlockName(std::string name, const std::string &version) {
 	std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c) { return (char)std::tolower(c); });
@@ -624,9 +677,9 @@ void CWCheatEngine::ParseCheats() {
 
 	if (force30 && !gameID_.empty() && !parser.Force30Found()) {
 		// Not in the game's own ini: take it straight from cheat.db, nothing is written.
-		CheatFileParser db(GetSysDirectory(DIRECTORY_CHEATS) / "cheat.db", gameID_);
+		CheatFileParser db;
 		db.SetForce30(true, true);
-		db.Parse();
+		db.ParseEntry(DatabaseEntry(gameID_));
 		const std::vector<CheatCode> dbCheats = db.GetCheats();
 		cheats_.insert(cheats_.end(), dbCheats.begin(), dbCheats.end());
 	}

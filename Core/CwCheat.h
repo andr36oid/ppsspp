@@ -1,4 +1,4 @@
-// Rough and ready CwCheats implementation, disabled by default.
+// Rough and ready CwCheats implementation.
 
 #pragma once
 
@@ -51,6 +51,7 @@ public:
 	std::vector<CheatFileInfo> FileInfo();
 	void ParseCheats();
 	void CreateCheatFile();
+	int ImportFromDatabase(bool onlyIfEmpty, const Path &selected = Path());
 	Path CheatFilename();
 	void Run();
 	bool HasCheats();

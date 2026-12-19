@@ -218,7 +218,7 @@ UI::EventReturn CwCheatScreen::OnImportBrowse(UI::EventParams &params) {
 	System_BrowseForFile(GetRequesterToken(), "Open cheat DB file", BrowseFileType::DB, [&](const std::string &value, int) {
 		Path path(value);
 		INFO_LOG(Log::System, "Attempting to load cheats from: '%s'", path.ToVisualString().c_str());
-		if (ImportCheats(path)) {
+		if (engine_ && engine_->ImportFromDatabase(false, path) > 0) {
 			g_Config.bReloadCheats = true;
 		} else {
 			// Show an error message?
@@ -229,7 +229,7 @@ UI::EventReturn CwCheatScreen::OnImportBrowse(UI::EventParams &params) {
 }
 
 UI::EventReturn CwCheatScreen::OnImportCheat(UI::EventParams &params) {
-	if (!ImportCheats(GetGlobalCheatFilePath())) {
+	if (!engine_ || !engine_->ImportFromDatabase(false)) {
 		// Show an error message?
 		errorMessageView_->SetVisibility(UI::V_VISIBLE);
 		return UI::EVENT_DONE;
@@ -240,96 +240,6 @@ UI::EventReturn CwCheatScreen::OnImportCheat(UI::EventParams &params) {
 	return UI::EVENT_DONE;
 }
 
-bool CwCheatScreen::ImportCheats(const Path & cheatFile) {
-	if (gameID_.length() != 9 || !engine_) {
-		WARN_LOG(Log::Common, "CWCHEAT: Incorrect ID(%s) - can't import cheats.", gameID_.c_str());
-		return false;
-	}
-
-	std::string gameID = StringFromFormat("_S %s-%s", gameID_.substr(0, 4).c_str(), gameID_.substr(4).c_str());
-
-	FILE *in = File::OpenCFile(cheatFile, "rt");
-	if (!in) {
-		WARN_LOG(Log::Common, "Unable to open %s\n", cheatFile.c_str());
-		return false;
-	}
-
-	std::vector<std::string> title;
-	std::vector<std::string> newList;
-
-	char linebuf[2048]{};
-	bool parseGameEntry = false;
-	bool parseCheatEntry = false;
-
-	while (in && !feof(in)) {
-		char *line = GetLineNoNewline(linebuf, sizeof(linebuf), in);
-
-		if (!line) {
-			continue;
-		}
-
-		if (line[0] == '_' && line[1] == 'S') {
-			parseGameEntry = gameID == line;
-			parseCheatEntry = false;
-		} else if (parseGameEntry && line[0] == '_' && line[1] == 'C') {
-			// Test if cheat already exists.
-			parseCheatEntry = !HasCheatWithName(std::string(line).substr(4));
-		}
-
-		if (!parseGameEntry) {
-			if (newList.size() > 0) {
-				// Only parse the first matching game entry.
-				break;
-			} else {
-				// Haven't yet found a matching game entry, continue parsing.
-				continue;
-			}
-		}
-
-		if (line[0] == '_' && (line[1] == 'S' || line[1] == 'G') && title.size() < 2) {
-			title.push_back(line);
-		} else if (parseCheatEntry && ((line[0] == '_' && (line[1] == 'C' || line[1] == 'L')) || line[0] == '/' || line[0] == '#')) {
-			newList.push_back(line);
-		}
-	}
-	fclose(in);
-
-	std::string title2;
-	// Hmm, this probably gets confused about BOMs?
-	FILE *inTitle2 = File::OpenCFile(engine_->CheatFilename(), "rt");
-	if (inTitle2) {
-		char temp[2048];
-		char *line = GetLineNoNewline(temp, sizeof(temp), inTitle2);
-		if (line)
-			title2 = line;
-		fclose(inTitle2);
-	}
-
-	FILE *append = File::OpenCFile(engine_->CheatFilename(), "at");
-	if (!append)
-		return UI::EVENT_SKIPPED;
-
-	if (title2.size() == 0 || title2[0] != '_' || title2[1] != 'S') {
-		for (int i = (int)title.size(); i > 0; i--) {
-			newList.insert(newList.begin(), title[i - 1]);
-		}
-	}
-
-	NOTICE_LOG(Log::Common, "Imported %u lines from %s.\n", (int)newList.size(), cheatFile.c_str());
-	if (newList.size() != 0) {
-		fputc('\n', append);
-	}
-
-	for (int i = 0; i < (int)newList.size(); i++) {
-		fprintf(append, "%s", newList[i].c_str());
-		if (i < (int)newList.size() - 1) {
-			fputc('\n', append);
-		}
-	}
-	fclose(append);
-	return true;
-}
-
 UI::EventReturn CwCheatScreen::OnCheckBox(int index) {
 	if (!RebuildCheatFile(index)) {
 		// TODO: Report error.  Let's reload the file, presumably it changed.
@@ -338,16 +248,6 @@ UI::EventReturn CwCheatScreen::OnCheckBox(int index) {
 	}
 
 	return UI::EVENT_DONE;
-}
-
-bool CwCheatScreen::HasCheatWithName(const std::string &name) {
-	for (const auto &existing : fileInfo_) {
-		if (name == existing.name) {
-			return true;
-		}
-	}
-
-	return false;
 }
 
 bool CwCheatScreen::RebuildCheatFile(int index) {
