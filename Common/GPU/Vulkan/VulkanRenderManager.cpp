@@ -1319,6 +1319,9 @@ void VulkanRenderManager::BindFramebufferAsRenderTarget(VKRFramebuffer *fb, VKRR
 				} else if (c.cmd == VKRRenderCommand::SCISSOR) {
 					curStepHasScissor_ = true;
 				}
+				// djparentx/DavPSP f78c27d5f. The rest can only set the same flags.
+				if (curStepHasViewport_ && curStepHasScissor_)
+					break;
 			}
 			if (clearMask != 0 && !MergeDepthStencilClear(clearMask, clearDepth, clearStencil)) {
 				if (depthLoad == VKRRenderPassLoadAction::CLEAR || stencilLoad == VKRRenderPassLoadAction::CLEAR) {
