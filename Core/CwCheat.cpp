@@ -2,6 +2,8 @@
 #include <cctype>
 #include <cstdint>
 #include <cstdio>
+#include <memory>
+#include "Common/File/VFS/VFS.h"
 
 #include "Common/Data/Text/I18n.h"
 #include "Common/StringUtils.h"
@@ -57,6 +59,7 @@ static inline std::string TrimString(const std::string &s) {
 
 class CheatFileParser {
 public:
+	CheatFileParser() = default;
 	CheatFileParser(const Path &filename, const std::string &gameID = "") {
 		fp_ = File::OpenCFile(filename, "rt");
 		validGameID_ = ReplaceAll(gameID, "-", "");
@@ -107,6 +110,13 @@ public:
 	// Force 30 FPS: enable the first cheat named like "30 FPS" / "30Hz" for this game.
 	// only: ignore every other cheat. db: multi-game file (cheat.db), exact ID match only.
 	void SetForce30(bool only, bool db) { force30_ = true; only30_ = only; db30_ = db; }
+	void ParseEntry(const std::vector<std::string> &lines) {
+		for (const auto &line : lines) {
+			if (line.size() >= 5 && line[0] == '_')
+				ParseLine(line);
+		}
+		Flush();
+	}
 	bool Force30Found() const { return force30Found_; }
 
 protected:
@@ -304,10 +314,17 @@ bool CheatFileParser::ValidateGameID(const std::string &gameID) {
 }
 
 // Settings the cheat list was last parsed with.
+static bool parsedUnlock = false;
+static bool unlockCodeActive = false;
 static bool parsedForce30 = false;
+
+bool UnlockByShorterWait() {
+	return g_Config.bUnlockFrameRate && !g_Config.bForce30FPS && !unlockCodeActive && !Achievements::HardcoreModeActive();
+}
 static bool parsedUserCheats = false;
 
 static void __CheatStop() {
+	unlockCodeActive = false;
 	if (cheatEngine) {
 		delete cheatEngine;
 		cheatEngine = nullptr;
@@ -351,7 +368,7 @@ void __CheatInit() {
 	// Always register the event, want savestates to be compatible whether cheats on or off.
 	CheatEvent = CoreTiming::RegisterEvent("CheatEvent", &hleCheat);
 
-	if (g_Config.bEnableCheats || g_Config.bForce30FPS) {
+	if (g_Config.bEnableCheats || g_Config.bForce30FPS || g_Config.bUnlockFrameRate) {
 		__CheatStart();
 	}
 
@@ -383,7 +400,7 @@ void __CheatDoState(PointerWrap &p) {
 }
 
 void hleCheat(u64 userdata, int cyclesLate) {
-	bool shouldBeEnabled = !Achievements::HardcoreModeActive() && (g_Config.bEnableCheats || g_Config.bForce30FPS);
+	bool shouldBeEnabled = !Achievements::HardcoreModeActive() && (g_Config.bEnableCheats || g_Config.bForce30FPS || g_Config.bUnlockFrameRate);
 
 	if (cheatsEnabled != shouldBeEnabled) {
 		// Okay, let's move to the desired state, then.
@@ -423,7 +440,7 @@ void hleCheat(u64 userdata, int cyclesLate) {
 		return;
 
 	// Reload on the "reload cheats" button, or when either setting was toggled in-game.
-	if (g_Config.bReloadCheats || parsedForce30 != g_Config.bForce30FPS || parsedUserCheats != g_Config.bEnableCheats) {
+	if (g_Config.bReloadCheats || parsedUnlock != g_Config.bUnlockFrameRate || parsedForce30 != g_Config.bForce30FPS || parsedUserCheats != g_Config.bEnableCheats) {
 		cheatEngine->ParseCheats();
 		parsedForce30 = g_Config.bForce30FPS;
 		parsedUserCheats = g_Config.bEnableCheats;
@@ -456,7 +473,125 @@ Path CWCheatEngine::CheatFilename() {
 	return filename_;
 }
 
+// Disc-local import from djparentx/DavPSP f78c27d5f (GPL-2.0+).
+// Look for this exact disc in the player's database before the read-only app asset.
+// A file explicitly selected with Browse is the sole source for that action.
+static std::vector<std::string> DatabaseEntry(const std::string &id, const Path &selected = Path(), bool bundledOnly = false) {
+	if (id.size() != 9)
+		return {};
+	const std::string header = "_S " + id.substr(0, 4) + "-" + id.substr(4);
+	for (int asset = bundledOnly ? 1 : 0; asset <= 1; ++asset) {
+		std::string file;
+		std::unique_ptr<uint8_t[]> bytes;
+		std::string_view text;
+		if (asset) {
+			if (!selected.empty())
+				break;
+			size_t size = 0;
+			bytes.reset(g_VFS.ReadFile("cheat.db", &size));
+			if (!bytes)
+				break;
+			text = std::string_view(reinterpret_cast<char *>(bytes.get()), size);
+		} else {
+			Path path = selected.empty() ? GetSysDirectory(DIRECTORY_CHEATS) / "cheat.db" : selected;
+			if (!File::Exists(path) || !File::ReadTextFileToString(path, &file))
+				continue;
+			text = file;
+		}
+		if (text.substr(0, 3) == "\xEF\xBB\xBF")
+			text.remove_prefix(3);
+		bool found = false;
+		std::vector<std::string> lines;
+		bool hasCode = false;
+		while (!text.empty()) {
+			size_t end = text.find('\n');
+			auto line = text.substr(0, end);
+			text.remove_prefix(end == std::string_view::npos ? text.size() : end + 1);
+			if (!line.empty() && line.back() == '\r')
+				line.remove_suffix(1);
+			if (line.substr(0, 2) == "_S") {
+				if (found)
+					break;
+				found = line == header;
+			}
+			if (!found || line.size() < 2)
+				continue;
+			if (line.substr(0, 2) == "_C") {
+				if (line.size() < 5 || line[2] < '0' || line[2] > '9')
+					continue;
+				hasCode = true;
+			}
+			lines.emplace_back(line);
+		}
+		if (hasCode)
+			return lines;
+	}
+	return {};
+}
+
+// Match actual switches, not the database's descriptive rows or revert codes.
+static bool IsUnlockName(std::string name, const std::string &version) {
+	std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c) { return (char)std::tolower(c); });
+	for (const char *skip : {"disable", "restore", "off", "default", "original", "↑", ">>>", "30/60"})
+		if (name.find(skip) != std::string::npos)
+			return false;
+	for (const char *prefix : {"force ", "better perf. 3: ", "rengoku "}) {
+		if (name.find(prefix) == 0) {
+			name.erase(0, strlen(prefix));
+			break;
+		}
+	}
+	bool match = false;
+	for (const char *tag : {"60 fps", "60fps", "60 hz", "60hz"}) {
+		if (name.find(tag) == 0) {
+			size_t n = strlen(tag);
+			match = n == name.size() || !std::isalnum((unsigned char)name[n]);
+			break;
+		}
+	}
+	if (!match)
+		return false;
+	// Patch revisions like "v2" are not disc versions. Some entries list
+	// multiple compatible PSP versions in one label, e.g. "1.06/1.07".
+	bool versioned = false;
+	for (size_t i = 0; i + 3 < name.size(); ++i) {
+		if (name[i + 1] == '.' && std::isdigit((unsigned char)name[i]) &&
+			std::isdigit((unsigned char)name[i + 2]) && std::isdigit((unsigned char)name[i + 3])) {
+			versioned = true;
+			if (name.compare(i, 4, version) == 0)
+				return true;
+		}
+	}
+	return !versioned;
+}
+
+static bool FindUnlockCode(const std::string &id, const std::string &version, CheatCode *code) {
+	for (bool bundledOnly : {false, true}) {
+		auto lines = DatabaseEntry(id, Path(), bundledOnly);
+		for (size_t i = 0; i < lines.size(); ++i) {
+			if (lines[i].compare(0, 2, "_C") != 0 || !IsUnlockName(TrimString(lines[i].substr(4)), version))
+				continue;
+			std::vector<std::string> candidate{lines[i]};
+			candidate[0][2] = '1';
+			for (size_t j = i + 1; j < lines.size() && lines[j].compare(0, 2, "_C") != 0; ++j) {
+				if (lines[j].compare(0, 2, "_L") == 0)
+					candidate.push_back(lines[j]);
+			}
+			CheatFileParser parser;
+			parser.ParseEntry(candidate);
+			auto parsed = parser.GetCheats();
+			if (parsed.size() == 1 && parser.GetErrors().empty() && parsed[0].lines.size() + 1 == candidate.size()) {
+				*code = std::move(parsed[0]);
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
 void CWCheatEngine::ParseCheats() {
+	parsedUnlock = g_Config.bUnlockFrameRate;
+	unlockCodeActive = false;
 	CheatFileParser parser(filename_, gameID_);
 	bool force30 = g_Config.bForce30FPS;
 	if (force30 && Force30ByCpuClock()) {
@@ -476,6 +611,16 @@ void CWCheatEngine::ParseCheats() {
 	// TODO: Report errors.
 
 	cheats_ = parser.GetCheats();
+
+	if (parsedUnlock && !force30 && !g_Config.bForce30FPS) {
+		if (!g_Config.bEnableCheats)
+			cheats_.clear();
+		CheatCode code;
+		if (!Achievements::HardcoreModeActive() && FindUnlockCode(gameID_, g_paramSFO.GetValueString("DISC_VERSION"), &code)) {
+			cheats_.push_back(std::move(code));
+			unlockCodeActive = true;
+		}
+	}
 
 	if (force30 && !gameID_.empty() && !parser.Force30Found()) {
 		// Not in the game's own ini: take it straight from cheat.db, nothing is written.

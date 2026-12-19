@@ -672,6 +672,7 @@ static const ConfigSetting graphicsSettings[] = {
 	ConfigSetting("SoftwareRendererJit", &g_Config.bSoftwareRenderingJit, true, CfgFlag::PER_GAME),
 	ConfigSetting("HardwareTransform", &g_Config.bHardwareTransform, true, CfgFlag::PER_GAME | CfgFlag::REPORT),
 	ConfigSetting("SoftwareSkinning", &g_Config.bSoftwareSkinning, true, CfgFlag::PER_GAME | CfgFlag::REPORT),
+	ConfigSetting("UnlockFrameRate", &g_Config.bUnlockFrameRate, false, CfgFlag::PER_GAME),
 	ConfigSetting("Force30FPS", &g_Config.bForce30FPS, false, CfgFlag::PER_GAME),
 	ConfigSetting("VulkanHardwareLines", &g_Config.bVulkanHardwareLines, true, CfgFlag::PER_GAME | CfgFlag::REPORT),
 	ConfigSetting("TextureFiltering", &g_Config.iTexFiltering, 1, CfgFlag::PER_GAME | CfgFlag::REPORT),
@@ -1434,6 +1435,9 @@ bool Config::Save(const char *saveReason) {
 
 // A lot more cleanup tasks should be moved into here, and some of these are severely outdated.
 void Config::PostLoadCleanup(bool gameSpecific) {
+	if (bForce30FPS)
+		bUnlockFrameRate = false;
+
 	// Override ppsspp.ini JIT value to prevent crashing
 	jitForcedOff = DefaultCpuCore() != (int)CPUCore::JIT && (g_Config.iCpuCore == (int)CPUCore::JIT || g_Config.iCpuCore == (int)CPUCore::JIT_IR);
 	if (jitForcedOff) {
@@ -1649,6 +1653,14 @@ bool Config::saveGameConfig(const std::string &pGameId, const std::string &title
 		}
 	});
 
+	Section *graphics = iniFile.GetOrCreateSection("Graphics");
+	if (!bGameSpecific || !overrideUnlock)
+		graphics->Delete("UnlockFrameRate");
+	if (bGameSpecific && force30Preset) {
+		graphics->Set("Force30FPSPreset", true);
+		graphics->Set("Force30FPS", true);
+	}
+
 	Section *postShaderSetting = iniFile.GetOrCreateSection("PostShaderSetting");
 	postShaderSetting->Clear();
 	for (const auto &[k, v] : mPostShaderSetting) {
@@ -1715,6 +1727,21 @@ bool Config::loadGameConfig(const std::string &pGameId, const std::string &title
 		appendedConfigUpdatedGames_.push_back(pGameId);
 	}
 
+	// Per-game files snapshot most settings. Keep the global unlock live until
+	// the player actually changes this switch or explicitly enables Force 30.
+	overrideUnlock = iniFile.Exists("Graphics", "UnlockFrameRate");
+	if (!overrideUnlock) {
+		IniFile global;
+		global.Load(iniFilename_);
+		global.GetOrCreateSection("Graphics")->Get("UnlockFrameRate", &bUnlockFrameRate, false);
+	}
+	iniFile.GetOrCreateSection("Graphics")->Get("Force30FPSPreset", &force30Preset, false);
+	force30Preset = force30Preset && bForce30FPS;
+	if (bForce30FPS && !force30Preset)
+		bUnlockFrameRate = false;
+	if (bUnlockFrameRate)
+		bForce30FPS = false;
+
 	PostLoadCleanup(true);
 	return true;
 }
@@ -1722,6 +1749,8 @@ bool Config::loadGameConfig(const std::string &pGameId, const std::string &title
 void Config::unloadGameConfig() {
 	if (bGameSpecific) {
 		changeGameSpecific();
+		overrideUnlock = false;
+		force30Preset = false;
 
 		IniFile iniFile;
 		iniFile.Load(iniFilename_);

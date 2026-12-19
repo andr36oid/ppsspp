@@ -473,7 +473,25 @@ void GameSettingsScreen::CreateGraphicsSettings(UI::ViewGroup *graphicsSettings)
 	graphicsSettings->Add(new CheckBox(&g_Config.bAudioStretch, gr->T("Stretch audio"),
 		gr->T("Smooths slow audio. Adds latency. Global.")));
 	graphicsSettings->Add(new CheckBox(&g_Config.bForce30FPS, gr->T("Force 30 FPS"),
-		gr->T("May slow game logic. Restart game.")));
+		gr->T("May slow game logic. Restart game.")))->OnClick.Add([](EventParams &) {
+		g_Config.force30Preset = false;
+		if (g_Config.bForce30FPS) {
+			g_Config.bUnlockFrameRate = false;
+			g_Config.overrideUnlock = g_Config.bGameSpecific;
+		}
+		return UI::EVENT_CONTINUE;
+	});
+
+	graphicsSettings->Add(new ItemHeader(gr->T("andr36oid")));
+	graphicsSettings->Add(new CheckBox(&g_Config.bUnlockFrameRate, gr->T("Unlock frame rate (experimental)"),
+		gr->T("Uses a 60 FPS code or shorter waits. May speed up play. Restart game.")))->OnClick.Add([](EventParams &) {
+		g_Config.overrideUnlock = g_Config.bGameSpecific;
+		if (g_Config.bUnlockFrameRate)
+			g_Config.bForce30FPS = false;
+		else if (g_Config.force30Preset)
+			g_Config.bForce30FPS = true;
+		return UI::EVENT_CONTINUE;
+	});
 
 	graphicsSettings->Add(new ItemHeader(gr->T("Performance")));
 	CheckBox *frameDuplication = graphicsSettings->Add(new CheckBox(&g_Config.bRenderDuplicateFrames, gr->T("Render duplicate frames to 60hz")));

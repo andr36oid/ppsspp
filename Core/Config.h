@@ -174,6 +174,9 @@ public:
 	bool bSoftwareRenderingJit;
 	bool bHardwareTransform; // only used in the GLES backend
 	bool bSoftwareSkinning;
+	bool bUnlockFrameRate = false;
+	bool overrideUnlock = false;  // Only game settings explicitly chosen by the player.
+	bool force30Preset = false;
 	bool bForce30FPS;  // andr36oid option from DavPSP ff987ef76/abd40859d, off by default (not exact: 30 fps cheats, flip delay)
 	bool bVulkanHardwareLines;  // andr36oid option from DavPSP 093712227, on by default (not exact)
 	bool bVendorBugChecksEnabled;

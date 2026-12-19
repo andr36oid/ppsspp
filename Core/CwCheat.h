@@ -18,6 +18,7 @@ void __CheatDoState(PointerWrap &p);
 
 // Return whether cheats are enabled and in effect.
 bool CheatsInEffect();
+bool UnlockByShorterWait();
 
 struct CheatLine {
 	uint32_t part1;

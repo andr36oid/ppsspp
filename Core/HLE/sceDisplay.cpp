@@ -36,6 +36,7 @@
 #include "Common/Serialize/SerializeMap.h"
 #include "Common/TimeUtil.h"
 #include "Core/Config.h"
+#include "Core/CwCheat.h"
 #include "Core/CoreTiming.h"
 #include "Core/CoreParameter.h"
 #include "Core/FrameTiming.h"
@@ -796,7 +797,9 @@ void __DisplayWaitForVblanks(const char *reason, int vblanks, bool callbacks) {
 
 	// These syscalls take about 115 us, so if the next vblank is before then, we're waiting extra.
 	// At least, on real firmware a wait >= 16500 into the frame will wait two.
-	if (cyclesToNextVblank <= usToCycles(115)) {
+	if (vblanks >= 2 && UnlockByShorterWait()) {
+		vblanks = 1;
+	} else if (cyclesToNextVblank <= usToCycles(115)) {
 		++vblanks;
 	}
 
