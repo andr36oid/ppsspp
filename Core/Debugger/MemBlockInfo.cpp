@@ -675,26 +675,9 @@ std::vector<MemBlockInfo> FindMemInfoByFlag(MemBlockFlags flags, uint32_t start,
 	return results;
 }
 
-static const char *FindWriteTagByFlag(MemBlockFlags flags, uint32_t start, uint32_t size, size_t *tagLen, bool flush = true) {
+static const char *FindWriteTagByFlag(MemBlockFlags flags, uint32_t start, uint32_t size, size_t *tagLen) {
+	// Caller holds pendingReadMutex until the tag and length have been consumed.
 	start = NormalizeAddress(start);
-
-	// See the comment in FindMemInfo() above. Note: the returned tag pointer is
-	// only valid until the next Mark() call per FastFindWriteTag()'s own contract,
-	// so callers must treat it as transient exactly as they already do.
-	//
-	// flush=false means we're being called from FormatMemWriteTagAtNoFlush(), which
-	// is only ever called from within FlushPendingMemInfo() - which already holds
-	// pendingReadMutex for its whole body. Locking it again here would deadlock (or
-	// be undefined behavior, since it's a plain non-recursive std::mutex), so only
-	// take the lock ourselves when we might not already be holding it.
-	std::unique_lock<std::mutex> guard(pendingReadMutex, std::defer_lock);
-	if (flush) {
-		if (pendingNotifyMinAddr1 < start + size && pendingNotifyMaxAddr1 >= start)
-			FlushPendingMemInfo();
-		if (pendingNotifyMinAddr2 < start + size && pendingNotifyMaxAddr2 >= start)
-			FlushPendingMemInfo();
-		guard.lock();
-	}
 	if (flags & MemBlockFlags::ALLOC) {
 		const char *tag = allocMap.FastFindWriteTag(MemBlockFlags::ALLOC, start, size, tagLen);
 		if (tag)
@@ -720,6 +703,18 @@ static const char *FindWriteTagByFlag(MemBlockFlags flags, uint32_t start, uint3
 }
 
 size_t FormatMemWriteTagAt(char *buf, size_t sz, const char *prefix, size_t prefixLen, uint32_t start, uint32_t size) {
+	// Check pending ranges before taking the non-recursive flush lock. Keep it
+	// across both lookups and the copy, since Mark can recycle the tag's storage.
+	const uint32_t addr = NormalizeAddress(start);
+	if (pendingNotifyMinAddr1 < addr + size && pendingNotifyMaxAddr1 >= addr)
+		FlushPendingMemInfo();
+	if (pendingNotifyMinAddr2 < addr + size && pendingNotifyMaxAddr2 >= addr)
+		FlushPendingMemInfo();
+	std::lock_guard<std::mutex> guard(pendingReadMutex);
+	return FormatMemWriteTagAtNoFlush(buf, sz, prefix, prefixLen, start, size);
+}
+
+size_t FormatMemWriteTagAtNoFlush(char *buf, size_t sz, const char *prefix, size_t prefixLen, uint32_t start, uint32_t size) {
 	size_t tagLen;
 	const char *tag = FindWriteTagByFlag(MemBlockFlags::WRITE, start, size, &tagLen);
 	if (tag && strcmp(tag, "MemInit") != 0) {
@@ -727,20 +722,6 @@ size_t FormatMemWriteTagAt(char *buf, size_t sz, const char *prefix, size_t pref
 	}
 	// Fall back to alloc and texture, especially for VRAM.  We prefer write above.
 	tag = FindWriteTagByFlag(MemBlockFlags::ALLOC | MemBlockFlags::TEXTURE, start, size, &tagLen);
-	if (tag) {
-		return truncate_cat(buf, sz, prefix, prefixLen, tag, tagLen);
-	}
-	return snprintf(buf, sz, "%s%08x_size_%08x", prefix, start, size);
-}
-
-size_t FormatMemWriteTagAtNoFlush(char *buf, size_t sz, const char *prefix, size_t prefixLen, uint32_t start, uint32_t size) {
-	size_t tagLen;
-	const char *tag = FindWriteTagByFlag(MemBlockFlags::WRITE, start, size, &tagLen, false);
-	if (tag && strcmp(tag, "MemInit") != 0) {
-		return truncate_cat(buf, sz, prefix, prefixLen, tag, tagLen);
-	}
-	// Fall back to alloc and texture, especially for VRAM.  We prefer write above.
-	tag = FindWriteTagByFlag(MemBlockFlags::ALLOC | MemBlockFlags::TEXTURE, start, size, &tagLen, false);
 	if (tag) {
 		return truncate_cat(buf, sz, prefix, prefixLen, tag, tagLen);
 	}
