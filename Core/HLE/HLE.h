@@ -233,6 +233,14 @@ ATTR_FORMAT_PRINTF(7, 8) T hleDoLog(Log t, LogLevel level, T res, const char *fi
 
 	if (convert_code && (int)res >= 0) {
 		level = LogLevel::LDEBUG;
+		// andr36oid: a success of a ...OrError / ...OrWarn call logs at debug level. When that level is off and
+		// nothing is reported, the line would be dropped by LogLine anyway: skip formatting the arguments.
+		if (!reportTag && !GenericLogEnabled(t, level)) {
+			if (leave) {
+				hleLeave();
+			}
+			return res;
+		}
 	}
 
 	char formatted_reason[4096] = {0};
