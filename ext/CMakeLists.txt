@@ -46,6 +46,7 @@ if (USE_LIBNX)
 	unset(UNIX CACHE)
 endif()
 
+add_subdirectory(soundtouch)
 add_subdirectory(snappy)
 add_subdirectory(lua-build)
 add_subdirectory(at3_standalone)

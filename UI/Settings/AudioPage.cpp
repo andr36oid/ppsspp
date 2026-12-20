@@ -52,9 +52,9 @@ void BuildAudioSettings(SettingsPage *page) {
 #endif
 	page->Header("Audio playback");
 
-	page->Setting(&g_Config.iAudioPlaybackMode);
+	page->Setting(&g_Config.iAudioPlaybackMode).Disabled(&g_Config.bAudioStretch);
 	page->Setting(&g_Config.bFillAudioGaps).EnabledFunc([]() {
-		return g_Config.iAudioPlaybackMode == (int)AudioSyncMode::GRANULAR;
+		return !g_Config.bAudioStretch && g_Config.iAudioPlaybackMode == (int)AudioSyncMode::GRANULAR;
 	});
 
 	page->Header("Game volume");
