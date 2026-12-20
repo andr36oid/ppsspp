@@ -195,6 +195,8 @@ struct TexCacheEntry {
 #endif
 	int lastFrame;
 	int lastSyncDomain;
+	int lastHashFrame = -1;
+	u32 hashGeneration = 0;
 	// Bytes of host memory the texture takes, set when it's built. See EstimateTexMemoryUsage.
 	u32 hostMemorySize = 0;
 
@@ -538,6 +540,7 @@ protected:
 	ShaderManagerCommon *shaderManager_;
 
 	bool clearCacheNextFrame_ = false;
+	u32 hashGeneration_ = 0;
 
 	int decimationCounter_ = 0;
 	int texelsScaledThisFrame_ = 0;

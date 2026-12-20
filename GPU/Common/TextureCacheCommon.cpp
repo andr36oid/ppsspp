@@ -712,6 +712,13 @@ TextureApplyResult TextureCacheCommon::ApplyTexture(bool doBind) {
 				// We don't set rehash = true here, the declaration above did it properly.
 			}
 
+			// DavPSP. In 2.0 HASH_RECHECK covers invalidations and CLUT siblings.
+			// Let that and the video check below override the optional shortcut.
+			if (rehash && g_Config.bTextureHashOncePerFrame && entry->lastHashFrame == gpuStats.totals.numFlips &&
+				entry->hashGeneration == hashGeneration_ && entry->bufw == bufw && !IsVideo(entry->addr)) {
+				rehash = false;
+			}
+
 			// CLUT recheck was triggered by a "CLUT twin" (same address, different CLUT) needing a rehash.
 			if (entry->status & TexStatus::HASH_RECHECK) {
 				// If it's reliable, we can skip the sync domain check, since it won't change under us.
@@ -766,6 +773,8 @@ TextureApplyResult TextureCacheCommon::ApplyTexture(bool doBind) {
 					WaitForDepthWrites(entry->addr, (textureBitsPerPixel[entry->format] * entry->bufw * h) / 8);
 				}
 				const u32 newFullHash = skipHash ? 0 : ComputeTextureHash(replacer_, entry->addr, entry->bufw, w, h, swizzled, entry);
+				entry->lastHashFrame = gpuStats.totals.numFlips;
+				entry->hashGeneration = hashGeneration_;
 				if (skipHash || newFullHash != entry->fullhash) {
 					// The texture changed. Throw it in the secondary cache. Then we'll create a new entry later.
 					gpuStats.perFrame.numTexturesChanged++;
@@ -975,6 +984,8 @@ TextureApplyResult TextureCacheCommon::ApplyTexture(bool doBind) {
 	if (!(entry->status & TexStatus::IS_PPGE_ATLAS) && !skipHash) {
 		WaitForDepthWrites(entry->addr, (textureBitsPerPixel[entry->format] * entry->bufw * h) / 8);
 		entry->fullhash = ComputeTextureHash(replacer_, entry->addr, entry->bufw, w, h, swizzled, entry);
+		entry->lastHashFrame = gpuStats.totals.numFlips;
+		entry->hashGeneration = hashGeneration_;
 	}
 
 	VERBOSE_LOG(Log::TexCache, "%08x: Creating new texture, hash %08x (maxSeenV=%d), w: %d h: %d, creating", texaddr, entry->fullhash, entry->maxSeenV, w, h);
@@ -3007,7 +3018,7 @@ void TexCacheMap::RemoveRange(TexCacheEntry *entry) {
 }
 
 void TextureCacheCommon::InvalidateAll(GPUInvalidationType /*unused*/) {
-	// We don't really do anything here right now.
+	++hashGeneration_;
 }
 
 void TextureCacheCommon::ClearNextFrame() {
