@@ -378,7 +378,7 @@ static constexpr ConfigSetting generalSettings[] = {
 	ConfigSetting("DisableHTTPS", SETTING(g_Config, bDisableHTTPS), false, CfgFlag::DONT_SAVE),
 	ConfigSetting("AutoLoadSaveState", SETTING(g_Config, iAutoLoadSaveState), 0, CfgFlag::PER_GAME)
 		.Label(I18NCat::SYSTEM, "Auto load savestate").Choices(autoLoadSaveStateNames),
-	ConfigSetting("EnableCheats", SETTING(g_Config, bEnableCheats), false, CfgFlag::PER_GAME | CfgFlag::REPORT)
+	ConfigSetting("EnableCheats", SETTING(g_Config, bEnableCheats), true, CfgFlag::PER_GAME | CfgFlag::REPORT)
 		.Label(I18NCat::SYSTEM, "Enable Cheats"),
 	ConfigSetting("EnablePlugins", SETTING(g_Config, bEnablePlugins), true, CfgFlag::PER_GAME | CfgFlag::REPORT)
 		.Label(I18NCat::SYSTEM, "Enable plugins"),
@@ -576,6 +576,7 @@ static constexpr const char *iOTimingMethodNames[] = { "Fast (lag on slow storag
 static constexpr const char *cPUCoreNames[] = { "Interpreter", "Dynarec/JIT (recommended)", "IR Interpreter", "JIT using IR" };
 
 static constexpr ConfigSetting cpuSettings[] = {
+	ConfigSetting("RtcPollSkip", SETTING(g_Config, bRtcPollSkip), false, CfgFlag::PER_GAME | CfgFlag::REPORT),
 	ConfigSetting("CPUCore", SETTING(g_Config, iCpuCore), &DefaultCpuCore, CfgFlag::PER_GAME | CfgFlag::REPORT)
 		.Label(I18NCat::SYSTEM, "CPU Core").Choices(cPUCoreNames),
 	ConfigSetting("SeparateSASThread", SETTING(g_Config, bSeparateSASThread), &DefaultSasThread, CfgFlag::PER_GAME | CfgFlag::REPORT),
@@ -993,6 +994,11 @@ static constexpr ConfigSetting graphicsSettings[] = {
 	ConfigSetting("AndroidHwScale", SETTING(g_Config, iAndroidHwScale), 0, CfgFlag::DEFAULT)
 		.Label(I18NCat::GRAPHICS, "Display Resolution (HW scaler)").Choices(androidHwScaleNames).OnChanged(&OnAndroidHwScaleChanged),
 	ConfigSetting("HighQualityDepth", SETTING(g_Config, bHighQualityDepth), true, CfgFlag::PER_GAME | CfgFlag::REPORT),
+	ConfigSetting("VulkanHardwareLines", SETTING(g_Config, bVulkanHardwareLines), true, CfgFlag::PER_GAME | CfgFlag::REPORT),
+	ConfigSetting("TextureHashOncePerFrame", SETTING(g_Config, bTextureHashOncePerFrame), false, CfgFlag::PER_GAME | CfgFlag::REPORT),
+	ConfigSetting("GeThread", SETTING(g_Config, bGeThread), false, CfgFlag::PER_GAME | CfgFlag::REPORT),
+	ConfigSetting("Force30FPS", SETTING(g_Config, bForce30FPS), false, CfgFlag::PER_GAME),
+	ConfigSetting("UnlockFrameRate", SETTING(g_Config, bUnlockFrameRate), false, CfgFlag::PER_GAME),
 	ConfigSetting("FrameSkip", SETTING(g_Config, iFrameSkip), 0, CfgFlag::PER_GAME | CfgFlag::REPORT)
 		.Label(I18NCat::GRAPHICS, "Frame Skipping").Choices(frameSkipNames),
 	ConfigSetting("AutoFrameSkip", SETTING(g_Config, bAutoFrameSkip), false, CfgFlag::PER_GAME | CfgFlag::REPORT)
@@ -1151,6 +1157,7 @@ static constexpr const char *androidAudioApiNames[] = { "AAudio", "OpenSL ES" };
 static constexpr const char *audioPlaybackModes[] = { "Smooth (reduces artifacts)", "Classic (lowest latency)" };
 
 static constexpr ConfigSetting soundSettings[] = {
+	ConfigSetting("AudioStretch", SETTING(g_Config, bAudioStretch), false, CfgFlag::DEFAULT),
 	ConfigSetting("Enable", SETTING(g_Config, bEnableSound), true, CfgFlag::PER_GAME)
 		.Label(I18NCat::AUDIO, "Enable Sound"),
 	ConfigSetting("ExtraAudioBuffering", SETTING(g_Config, bExtraAudioBuffering), false, CfgFlag::DEFAULT)
@@ -2167,6 +2174,8 @@ bool Config::Save(const char *saveReason) {
 
 // A lot more cleanup tasks should be moved into here, and some of these are severely outdated.
 void Config::PostLoadCleanup() {
+	if (bForce30FPS)
+		bUnlockFrameRate = false;
 	for (const auto &[setting, value] : forcedBools_) {
 		*setting = value;
 	}
@@ -2524,6 +2533,15 @@ bool Config::SaveGameConfig(const std::string &gameId, std::string_view titleFor
 		}
 	}
 
+	Section *graphics = iniFile.GetOrCreateSection("Graphics");
+	if (!IsGameSpecific() || !overrideUnlock)
+		graphics->Delete("UnlockFrameRate");
+	graphics->Delete("Force30FPSPreset");
+	if (IsGameSpecific() && force30Preset) {
+		graphics->Set("Force30FPSPreset", true);
+		graphics->Set("Force30FPS", true);
+	}
+
 	Section *postShaderSetting = iniFile.GetOrCreateSection("PostShaderSetting");
 	postShaderSetting->Clear();
 	for (const auto &[k, v] : mPostShaderSetting) {
@@ -2607,6 +2625,23 @@ bool Config::LoadGameConfig(const std::string &gameId) {
 		appendedConfigUpdatedGames_.push_back(gameId);
 	}
 
+	// Per-game files snapshot most settings. Keep the global unlock live until
+	// the player actually changes this switch or explicitly enables Force 30.
+	overrideUnlock = iniFile.GetOrCreateSection("Graphics")->HasKey("UnlockFrameRate");
+	if (!overrideUnlock) {
+		IniFile global;
+		global.Load(iniFilename_);
+		bUnlockFrameRate = false;
+		global.GetOrCreateSection("Graphics")->Get("UnlockFrameRate", &bUnlockFrameRate);
+	}
+	force30Preset = false;
+	iniFile.GetOrCreateSection("Graphics")->Get("Force30FPSPreset", &force30Preset);
+	force30Preset = force30Preset && bForce30FPS;
+	if (bForce30FPS && !force30Preset)
+		bUnlockFrameRate = false;
+	if (bUnlockFrameRate)
+		bForce30FPS = false;
+
 	PostLoadCleanup();
 
 	DEBUG_LOG(Log::Config, "Game-specific config loaded: %s", gameId_.c_str());
@@ -2618,6 +2653,8 @@ void Config::UnloadGameConfig() {
 
 	// Leave game-specific mode.
 	gameId_.clear();
+	overrideUnlock = false;
+	force30Preset = false;
 
 	// Reload all settings from the main ini file.
 	IniFile iniFile;

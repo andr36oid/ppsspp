@@ -251,6 +251,7 @@ public:
 	bool bLogNativeCrashStackTraces;
 
 	bool bFastMemory;
+	bool bRtcPollSkip = false;
 	int iCpuCore;
 	// Run homebrew's Media Engine code (Core/MIPS/MeCore.h). Global for now, in developer settings.
 	bool bEmulateMediaEngine;
@@ -360,6 +361,13 @@ public:
 
 	bool bShowImDebugger;
 
+	bool bVulkanHardwareLines = true;
+	bool bTextureHashOncePerFrame = false;
+	bool bGeThread = false;
+	bool bForce30FPS = false;
+	bool overrideUnlock = false;
+	bool force30Preset = false;
+	bool bUnlockFrameRate = false;
 	int iFrameSkip;
 	bool bAutoFrameSkip;
 
@@ -452,6 +460,7 @@ public:
 	bool bShowGPOLEDs;
 
 	// Sound
+	bool bAudioStretch = false;
 	bool bEnableSound;
 	int iSDLAudioBufferSize;
 	int iAudioBufferSize;

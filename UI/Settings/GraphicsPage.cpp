@@ -331,6 +331,44 @@ void BuildGraphicsSettings(SettingsPage *page) {
 	page->Header();
 	page->Setting(&g_Config.iBloomHack).Disabled(&g_Config.bSoftwareRendering).Hint({I18NCat::GRAPHICS, "ReducesBloomArtifactsHint", "Reduces artifacts in visual effects like blooms at higher resolutions."});
 
+	auto addHack = [page](bool *setting, const char *label, const char *note, EventCallback change = {}) {
+		page->Custom(label, [=](UI::ViewGroup *parent) -> UI::View * {
+			auto *box = parent->Add(new CheckBox(setting, T(I18NCat::GRAPHICS, label), T(I18NCat::GRAPHICS, note)));
+			if (change)
+				box->OnClick.Add(change);
+			return box;
+		});
+	};
+	page->Header("Speed hacks (DavPSP)");
+	addHack(&g_Config.bVulkanHardwareLines, "Vulkan hardware lines",
+		"GPU draws thin lines differently. Restart game.");
+	addHack(&g_Config.bTextureHashOncePerFrame, "Check textures once per frame",
+		"May miss changes with lazy caching off.");
+	addHack(&g_Config.bRtcPollSkip, "Skip clock polling",
+		"May change game timing.");
+	addHack(&g_Config.bGeThread, "GPU thread",
+		"Vulkan only. May glitch or slow down. Restart game.");
+	addHack(&g_Config.bAudioStretch, "Stretch audio",
+		"Smooths slow audio. Adds latency. Global.");
+	addHack(&g_Config.bForce30FPS, "Force 30 FPS",
+		"May slow game logic. Restart game.", [](EventParams &) {
+		g_Config.force30Preset = false;
+		if (g_Config.bForce30FPS) {
+			g_Config.bUnlockFrameRate = false;
+			g_Config.overrideUnlock = g_Config.IsGameSpecific();
+		}
+	});
+
+	page->Header("andr36oid");
+	addHack(&g_Config.bUnlockFrameRate, "Unlock frame rate (experimental)",
+		"Uses a 60 FPS code or shorter waits. May speed up play. Restart game.", [](EventParams &) {
+		g_Config.overrideUnlock = g_Config.IsGameSpecific();
+		if (g_Config.bUnlockFrameRate)
+			g_Config.bForce30FPS = false;
+		else if (g_Config.force30Preset)
+			g_Config.bForce30FPS = true;
+	});
+
 	page->Header("Latency");
 
 	if (draw->GetDeviceCaps().setMaxFrameLatencySupported) {

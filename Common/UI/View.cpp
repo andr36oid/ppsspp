@@ -912,7 +912,13 @@ void CheckBox::Draw(UIContext &dc) {
 	const float availWidth = bounds_.w - paddingX * 2 - imageW - paddingX;
 
 	const Bounds bounds = ContentBounds();
-	if (!text_.empty()) {
+	if (!smallText_.empty()) {
+		const float titleH = bounds.h * 0.55f;
+		Bounds title(bounds.x + paddingX, bounds.y, availWidth, titleH);
+		Bounds note(title.x, title.y + titleH, availWidth, bounds.h - titleH);
+		dc.DrawTextRectSqueeze(dc.GetTheme().uiFont, text_, title, style.fgColor, ALIGN_VCENTER);
+		dc.DrawTextRectSqueeze(dc.GetTheme().uiFontSmall, smallText_, note, style.fgColor, ALIGN_VCENTER);
+	} else if (!text_.empty()) {
 		Bounds textBounds(bounds.x + paddingX, bounds.y, availWidth, bounds.h);
 		dc.DrawTextRectSqueeze(dc.GetTheme().uiFont, text_, textBounds, style.fgColor, ALIGN_VCENTER | FLAG_WRAP_TEXT);
 	}
