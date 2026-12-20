@@ -65,12 +65,10 @@ protected:
 
 private:
 	void OnCheckBox(int index);
-	bool ImportCheats(const Path &cheatFile, int *cheatsFound);
 
 	void ImportAndReport(const Path &cheatFile);
 
 	enum { INDEX_ALL = -1 };
-	bool HasCheatWithName(const std::string &name);
 	bool RebuildCheatFile(int index);
 
 	CWCheatEngine *engine_ = nullptr;

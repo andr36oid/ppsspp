@@ -1,4 +1,4 @@
-// Rough and ready CwCheats implementation, disabled by default.
+// Rough and ready CwCheats implementation.
 
 #pragma once
 
@@ -19,6 +19,7 @@ void __CheatDoState(PointerWrap &p);
 
 // Return whether cheats are enabled and in effect.
 bool CheatsInEffect();
+bool UnlockByShorterWait();
 
 struct CheatLine {
 	uint32_t part1;
@@ -64,6 +65,7 @@ public:
 	std::vector<CheatFileInfo> FileInfo(std::vector<std::string> *errors = nullptr) const;
 	void ParseCheats();
 	void CreateCheatFile();
+	int ImportFromDatabase(bool onlyIfEmpty, const Path &selected = Path());
 	const Path &CheatFilename() const {
 		return filename_;
 	}
@@ -102,6 +104,7 @@ private:
 
 class CheatFileParser {
 public:
+	CheatFileParser() = default;
 	CheatFileParser(const Path &filename, std::string_view gameID = "");
 	~CheatFileParser();
 
@@ -132,4 +135,26 @@ protected:
 	bool gameEnabled_ = true;
 	bool gameRiskyEnabled_ = false;
 	bool cheatEnabled_ = false;
+
+public:
+	// Force 30 FPS: enable the first cheat named like "30 FPS" / "30Hz" for this game.
+	// only: ignore every other cheat. db: multi-game file (cheat.db), exact ID match only.
+	void SetForce30(bool only, bool db) { force30_ = true; only30_ = only; db30_ = db; }
+	void ParseEntry(const std::vector<std::string> &lines) {
+		int lineNumber = 0;
+		for (const auto &line : lines) {
+			++lineNumber;
+			if (line.size() >= 5 && line[0] == '_')
+				ParseLine(line, lineNumber);
+		}
+		Flush();
+	}
+	bool Force30Found() const { return force30Found_; }
+
+protected:
+	bool force30_ = false;
+	bool only30_ = false;
+	bool db30_ = false;
+	bool force30Found_ = false;
+	bool done_ = false;
 };

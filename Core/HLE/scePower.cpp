@@ -29,6 +29,7 @@
 #include "Core/Config.h"
 #include "Core/System.h"
 #include "Core/Compatibility.h"
+#include "Core/ELF/ParamSFO.h"
 #include "Core/Debugger/MemBlockInfo.h"
 
 #include "Core/HLE/scePower.h"
@@ -79,7 +80,23 @@ int PowerScaleFromDefaultClock(int us) {
 	return (int)((s64)us * 222000000 / (pllFreq > 0 ? pllFreq : 222000000));
 }
 
+// Games that pick their own 30 FPS mode from the CPU clock: Gran Turismo runs its 30 FPS mode at 222 MHz,
+// with game logic at full speed (60 FPS at 333 MHz). Force 30 FPS uses that instead of halving flips.
+bool Force30ByCpuClock() {
+	if (!g_Config.bForce30FPS)
+		return false;
+	static const char *const ids[] = { "UCUS98632", "UCES01245", "UCJS10100", "UCAS40265" };
+	const std::string id = g_paramSFO.GetDiscID();
+	for (const char *gameId : ids) {
+		if (id == gameId)
+			return true;
+	}
+	return false;
+}
+
 int GetLockedCPUSpeedMhz() {
+	if (Force30ByCpuClock())
+		return 222;
 	return PSP_CoreParameter().compat.flags().RequireDefaultCPUClock ? 0 : g_Config.iLockedCPUSpeed;
 }
 

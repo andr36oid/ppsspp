@@ -461,20 +461,10 @@ static char *GetLineNoNewline(char *temp, int sz, FILE *fp) {
 }
 
 void CwCheatScreen::ImportAndReport(const Path &cheatFile) {
-	int cheatCount = 0;
-	if (!ImportCheats(cheatFile, &cheatCount)) {
-		// Show an error message?
-		if (!File::Exists(cheatFile)) {
-			auto er = GetI18NCategory(I18NCat::ERRORS);
-			errorMessage_ = ApplySafeSubstitutions(er->T("File not found: %1"), "");
-			errorLevel_ = NoticeLevel::WARN;
-		} else {
-			auto di = GetI18NCategory(I18NCat::DIALOG);
-			errorMessage_ = di->T("LoadingFailed");
-			errorLevel_ = NoticeLevel::ERROR;
-		}
-		errorDetails_ = GetFriendlyPath(cheatFile);
-	} else if (cheatCount == 0) {
+	if (!engine_)
+		return;
+	const int cheatCount = engine_->ImportFromDatabase(false, cheatFile);
+	if (cheatCount == 0) {
 		auto cw = GetI18NCategory(I18NCat::CWCHEATS);
 		// Show an error message?
 		errorLevel_ = NoticeLevel::INFO;
@@ -485,7 +475,7 @@ void CwCheatScreen::ImportAndReport(const Path &cheatFile) {
 		// Show a success message?
 		errorLevel_ = NoticeLevel::SUCCESS;
 		errorMessage_ = ApplySafeSubstitutions(cw->T("Added %1 cheats for this game"), cheatCount);
-		errorDetails_ = GetFriendlyPath(cheatFile);
+		errorDetails_ = cheatFile.empty() ? "" : GetFriendlyPath(cheatFile);
 	}
 	g_Config.bReloadCheats = true;
 	RecreateViews();
@@ -504,107 +494,7 @@ void CwCheatScreen::OnImportBrowse(UI::EventParams &params) {
 }
 
 void CwCheatScreen::OnImportCheat(UI::EventParams &params) {
-	const Path importPath = GetGlobalCheatFilePath();
-	ImportAndReport(importPath);
-}
-
-bool CwCheatScreen::ImportCheats(const Path &cheatFile, int *cheatsFound) {
-	if (gameID_.length() != 9 || !engine_) {
-		WARN_LOG(Log::CwCheats, "CWCHEAT: Incorrect ID(%s) - can't import cheats.", gameID_.c_str());
-		return false;
-	}
-
-	FILE *in = File::OpenCFile(cheatFile, "rt");
-	if (!in) {
-		WARN_LOG(Log::CwCheats, "Unable to open %s\n", cheatFile.c_str());
-		return false;
-	}
-
-	std::string gameID = StringFromFormat("_S %s-%s", gameID_.substr(0, 4).c_str(), gameID_.substr(4).c_str());
-
-	std::vector<std::string> title;
-	std::vector<std::string> newList;
-
-	char linebuf[2048]{};
-	bool parseGameEntry = false;
-	bool parseCheatEntry = false;
-
-	(*cheatsFound) = 0;
-	while (in && !feof(in)) {
-		char *line = GetLineNoNewline(linebuf, sizeof(linebuf), in);
-
-		if (!line) {
-			continue;
-		}
-
-		if (line[0] == '_' && line[1] == 'S') {
-			parseGameEntry = gameID == line;
-			parseCheatEntry = false;
-		} else if (parseGameEntry && line[0] == '_' && line[1] == 'C') {
-			// Test if cheat already exists. A malformed/truncated line (e.g. just
-			// "_C" or "_C0" with no name) is shorter than 4 chars - substr(4) would
-			// throw std::out_of_range, uncaught here, crashing the whole app.
-			std::string lineStr(line);
-			parseCheatEntry = lineStr.size() < 4 || !HasCheatWithName(lineStr.substr(4));
-		}
-
-		if (!parseGameEntry) {
-			if (newList.size() > 0) {
-				// Only parse the first matching game entry.
-				break;
-			} else {
-				// Haven't yet found a matching game entry, continue parsing.
-				continue;
-			}
-		}
-
-		if (line[0] == '_' && (line[1] == 'S' || line[1] == 'G') && title.size() < 2) {
-			title.push_back(line);
-		} else if (parseCheatEntry && ((line[0] == '_' && (line[1] == 'C' || line[1] == 'L' || line[1] == 'M')) || line[0] == '/' || line[0] == '#')) {
-			newList.push_back(line);
-			// Only the name lines count, the rest are a cheat's codes and comments.
-			if (line[0] == '_' && line[1] == 'C') {
-				(*cheatsFound)++;
-			}
-		}
-	}
-	fclose(in);
-
-	std::string title2;
-	// Hmm, this probably gets confused about BOMs?
-	FILE *inTitle2 = File::OpenCFile(engine_->CheatFilename(), "rt");
-	if (inTitle2) {
-		char temp[2048];
-		char *line = GetLineNoNewline(temp, sizeof(temp), inTitle2);
-		if (line)
-			title2 = line;
-		fclose(inTitle2);
-	}
-
-	FILE *append = File::OpenCFile(engine_->CheatFilename(), "at");
-	if (!append) {
-		return false;
-	}
-
-	if (title2.size() == 0 || title2[0] != '_' || title2[1] != 'S') {
-		for (int i = (int)title.size(); i > 0; i--) {
-			newList.insert(newList.begin(), title[i - 1]);
-		}
-	}
-
-	NOTICE_LOG(Log::Common, "Imported %u lines from %s.\n", (int)newList.size(), cheatFile.c_str());
-	if (newList.size() != 0) {
-		fputc('\n', append);
-	}
-
-	for (int i = 0; i < (int)newList.size(); i++) {
-		fprintf(append, "%s", newList[i].c_str());
-		if (i < (int)newList.size() - 1) {
-			fputc('\n', append);
-		}
-	}
-	fclose(append);
-	return true;
+	ImportAndReport(Path());
 }
 
 void CwCheatScreen::OnCheckBox(int index) {
@@ -612,16 +502,6 @@ void CwCheatScreen::OnCheckBox(int index) {
 		// TODO: Report error.  Let's reload the file, presumably it changed.
 		RecreateViews();
 	}
-}
-
-bool CwCheatScreen::HasCheatWithName(const std::string &name) {
-	for (const auto &existing : fileInfo_) {
-		if (name == existing.name) {
-			return true;
-		}
-	}
-
-	return false;
 }
 
 bool CwCheatScreen::RebuildCheatFile(int index) {
