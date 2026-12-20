@@ -183,6 +183,7 @@ public:
 	void WaitForDepthWrites(u32 addr, u32 size);
 
 protected:
+	bool allowHwLines_ = false;
 	bool CheckClipFlags(bool useHwTransform) const;
 
 	void DecodeVerts(const VertexDecoder *dec, u8 *dest);
