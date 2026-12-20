@@ -250,7 +250,84 @@ void VtxDec_Tu8_C5551_Ps16(const u8 *srcp, u8 *dstp, int numVerts, const UVScale
 	uint32x2_t lowbits = vdup_n_u32(0x00070707);
 
 	// Two vertices at a time, we can share some calculations.
-	// Doing four vertices at a time might be even better, can share more of the pesky color format conversion.
+#if PPSSPP_ARCH(ARM64_NEON)
+	// andr36oid: four vertices per step (40 source bytes, 96 output bytes), same results bit for bit as the two-vertex
+	// loop below. Keep 2.0's pair and scalar tails.
+	// - Three loads read exactly the 40 bytes (the third overlaps the second), TBL sorts them into uv bytes,
+	//   y/z pairs and x + colour, so no general-purpose register round trips.
+	// - Positions: SCVTF with 15 fraction bits is the same as int->float then * (1/32768): both are exact for s16.
+	// - UV: use the same fused multiply-add as the pair loop.
+	// - Colour: per byte, (c5 << 3) + ((c5 << 3) >> 5), which equals the 32-bit formula below (the RGBA5551 fix);
+	//   alpha byte 0xF8 + 7 = 0xFF.
+	// - Stores: ST3 of 64-bit elements writes [u v] [col x] [y z] for two vertices.
+	if (count >= 4) {
+		int i = 0;
+		// table indices into {bytes 0..15, 16..31, 24..39}: source byte b is index b below 32, b + 8 from 32 on
+		static const uint8_t tblUV[8] = { 0, 1, 10, 11, 20, 21, 30, 31 };
+		static const uint8_t tblYZ[16] = { 6, 7, 8, 9, 16, 17, 18, 19, 26, 27, 28, 29, 44, 45, 46, 47 };
+		static const uint8_t tblXC[16] = { 4, 5, 14, 15, 24, 25, 42, 43, 2, 3, 12, 13, 22, 23, 40, 41 };
+		static const int16_t shA[8] = { 3, -7, 3, -7, 3, -7, 3, -7 };
+		static const int16_t shB[8] = { 6, -15, 6, -15, 6, -15, 6, -15 };
+		const uint8x8_t idxUV = vld1_u8(tblUV);
+		const uint8x16_t idxYZ = vld1q_u8(tblYZ);
+		const uint8x16_t idxXC = vld1q_u8(tblXC);
+		const int16x8_t shiftA = vld1q_s16(shA);
+		const int16x8_t shiftB = vld1q_s16(shB);
+		const uint16x8_t lowByte = vdupq_n_u16(0x00FF);
+		const uint8x16_t topBits = vdupq_n_u8(0xF8);
+		uint16x8_t alpha8 = vdupq_n_u16(0xFFFF);
+		const u8 *s = srcp;
+		float *d = (float *)dstp;
+		for (; count - i >= 4; i += 4, s += 40, d += 24) {
+			uint8x16x3_t in;
+			in.val[0] = vld1q_u8(s);
+			in.val[1] = vld1q_u8(s + 16);
+			in.val[2] = vld1q_u8(s + 24);
+			uint8x8_t uv8 = vqtbl3_u8(in, idxUV);
+			int16x8_t yz16 = vreinterpretq_s16_u8(vqtbl3q_u8(in, idxYZ));
+			uint16x8_t xc16 = vreinterpretq_u16_u8(vqtbl3q_u8(in, idxXC));
+
+			uint16x8_t uv16 = vmovl_u8(uv8);
+			float32x4_t uv01 = vfmaq_f32(uvOffset, vcvtq_f32_u32(vmovl_u16(vget_low_u16(uv16))), uvScale);
+			float32x4_t uv23 = vfmaq_f32(uvOffset, vcvtq_f32_u32(vmovl_high_u16(uv16)), uvScale);
+			float32x4_t yz01 = vcvtq_n_f32_s32(vmovl_s16(vget_low_s16(yz16)), 15);
+			float32x4_t yz23 = vcvtq_n_f32_s32(vmovl_high_s16(yz16), 15);
+			float32x4_t x = vcvtq_n_f32_s32(vmovl_s16(vget_low_s16(vreinterpretq_s16_u16(xc16))), 15);
+
+			alpha8 = vandq_u16(alpha8, xc16);
+			// [c0 c0 c1 c1 c2 c2 c3 c3]: the low half of each 32-bit lane makes bytes R, G, the high half B, A
+			int16x8_t cc = vreinterpretq_s16_u16(vzip2q_u16(xc16, xc16));
+			uint16x8_t a = vreinterpretq_u16_s16(vshlq_s16(cc, shiftA));  // c << 3 | c >> 7 (byte 0 of each half)
+			uint16x8_t b = vreinterpretq_u16_s16(vshlq_s16(cc, shiftB));  // c << 6 | c >> 15 (byte 1 of each half)
+			uint8x16_t t = vandq_u8(vreinterpretq_u8_u16(vbslq_u16(lowByte, a, b)), topBits);
+			uint32x4_t col = vreinterpretq_u32_u8(vsraq_n_u8(t, t, 5));
+
+			uint64x2x3_t o01, o23;
+			o01.val[0] = vreinterpretq_u64_f32(uv01);
+			o01.val[1] = vreinterpretq_u64_u32(vzip1q_u32(col, vreinterpretq_u32_f32(x)));
+			o01.val[2] = vreinterpretq_u64_f32(yz01);
+			o23.val[0] = vreinterpretq_u64_f32(uv23);
+			o23.val[1] = vreinterpretq_u64_u32(vzip2q_u32(col, vreinterpretq_u32_f32(x)));
+			o23.val[2] = vreinterpretq_u64_f32(yz23);
+			vst3q_u64((uint64_t *)d, o01);
+			vst3q_u64((uint64_t *)(d + 12), o23);
+		}
+		if (i == count) {
+			// The two-vertex loop's last 16-byte position store reaches into the u of the vertex after the end,
+			// with the vertex after the end's uv read as s16. Write the same.
+			dst[i].u = (float)(int16_t)src[i].uv * (1.0f / 32768.0f);
+		}
+		// Only bit 15 of the AND of all colours counts in the end (alpha & alpha >> 32, then bit 15): fold the four
+		// colour lanes (4..7) and clear bit 15 of alpha when any colour had it clear.
+		uint64_t a64 = vgetq_lane_u64(vreinterpretq_u64_u16(alpha8), 1);
+		a64 &= a64 >> 32;
+		a64 &= a64 >> 16;
+		alpha &= ~(uint64_t)(~a64 & 0x8000);
+		src += i;
+		dst += i;
+		count -= i;
+	}
+#endif
 	while (count >= 2) {
 		int16x4_t pos0 = vld1_s16(&src[0].x);
 		int16x4_t pos1 = vld1_s16(&src[1].x);
