@@ -37,6 +37,7 @@
 #include "Common/Serialize/SerializeFuncs.h"
 #include "Common/Serialize/SerializeMap.h"
 #include "Common/TimeUtil.h"
+#include "GPU/GeWorker.h"
 #include "Core/Config.h"
 #include "Core/CoreTiming.h"
 #include "Core/CoreParameter.h"
@@ -843,6 +844,7 @@ void __DisplaySetDisplayLayoutConfig(const DisplayLayoutConfig &config) {
 }
 
 void __DisplayFlip(int cyclesLate) {
+	GeWorker::Barrier("__DisplayFlip");  // DavPSP GE thread
 	// Runs on each vblank that hasn't flipped yet, and holds the frame-idle sleep.
 	PROFILE_THIS_SCOPE("flip");
 	if (!gpu) {

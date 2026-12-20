@@ -16,6 +16,7 @@
 // https://github.com/hrydgard/ppsspp and http://www.ppsspp.org/.
 
 #include <atomic>
+#include "GPU/GeWorker.h"
 #include "ppsspp_config.h"
 
 #ifdef _WIN32
@@ -1121,6 +1122,7 @@ void PSP_RunLoopWhileState() {
 
 void PSP_RunLoopFor(int cycles) {
 	Core_RunLoopUntil(CoreTiming::GetTicks(currentMIPS) + cycles);
+	GeWorker::Barrier("RunLoopEnd");
 }
 
 const char *DumpFileTypeToString(DumpFileType type) {

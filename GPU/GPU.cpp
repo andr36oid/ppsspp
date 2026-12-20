@@ -15,6 +15,7 @@
 // Official git repository and contact information can be found at
 // https://github.com/hrydgard/ppsspp and http://www.ppsspp.org/.
 
+#include "GPU/GeWorker.h"
 #include "ppsspp_config.h"
 
 #include "Common/TimeUtil.h"
@@ -94,6 +95,7 @@ bool GPU_Init(GPUCore gpuCore, GraphicsContext *ctx, Draw::DrawContext *draw) {
 	GPUCommon *createdGPU = CreateGPUCore(gpuCore, ctx, draw);
 
 	gpu = createdGPU;
+	GeWorker::Configure(gpu && gpuCore == GPUCORE_VULKAN);
 
 	return gpu != nullptr;
 }
@@ -103,6 +105,7 @@ bool GPU_Init(GPUCore gpuCore, GraphicsContext *ctx, Draw::DrawContext *draw) {
 #endif
 
 void GPU_Shutdown() {
+	GeWorker::Stop();
 	GPUStepping::Reset();
 	delete gpu;
 	gpu = nullptr;

@@ -24,6 +24,7 @@
 #include <set>
 #include <vector>
 
+#include "GPU/GeWorker.h"
 #include "Common/Profiler/Profiler.h"
 
 #include "Common/Serialize/Serializer.h"
@@ -460,6 +461,7 @@ void ForceCheck(MIPSState *mips) {
 }
 
 void Advance(MIPSState *mips) {
+	GeWorker::DrainDeferred();
 	PROFILE_THIS_SCOPE("advance");
 	int cyclesExecuted = slicelength - mips->downcount;
 	RunOtherCPUs(cyclesExecuted);

@@ -40,6 +40,7 @@
 #include "Core/HLE/KernelWaitHelpers.h"
 #include "GPU/GPUState.h"
 #include "GPU/GPUCommon.h"
+#include "GPU/GeWorker.h"
 
 static const int LIST_ID_MAGIC = 0x35000000;
 
@@ -66,6 +67,7 @@ public:
 	GeIntrHandler() : IntrHandler(PSP_GE_INTR) {}
 
 	bool run(PendingInterrupt& pend) override {
+		GeWorker::Barrier("run");
 		if (ge_pending_cb.empty()) {
 			// sceGeBreak(1) got there first.  If interrupts were off, this one had already been raised.
 			DEBUG_LOG(Log::sceGe, "Ignoring GE interrupt, nothing pending anymore");
@@ -163,6 +165,7 @@ public:
 	}
 
 	void handleResult(PendingInterrupt& pend) override {
+		GeWorker::Barrier("handleResult");
 		// Only from a broken savestate: the interrupt was running, but nothing is pending.
 		if (ge_pending_cb.empty()) {
 			ERROR_LOG(Log::sceGe, "GE interrupt finished with nothing pending");
@@ -303,6 +306,11 @@ void __GeShutdown() {
 }
 
 bool __GeTriggerSync(GPUSyncType type, int id, u64 atTicks) {
+	// DavPSP GE thread: CoreTiming is not thread-safe, so the GE thread defers this to the emulation thread.
+	if (GeWorker::OnWorker()) {
+		GeWorker::Defer([=]() { __GeTriggerSync(type, id, atTicks); });
+		return true;
+	}
 	u64 userdata = (u64)id << 32 | (u64)type;
 	s64 future = atTicks - CoreTiming::GetTicks(currentMIPS);
 	if (type == GPU_SYNC_DRAW) {
@@ -330,6 +338,11 @@ void __GeCancelRaisedInterrupts(bool interruptRunning) {
 }
 
 bool __GeTriggerInterrupt(int listid, u32 pc, u64 atTicks) {
+	// DavPSP GE thread: deferred to the emulation thread (pending interrupt list and CoreTiming event, in order).
+	if (GeWorker::OnWorker()) {
+		GeWorker::Defer([=]() { __GeTriggerInterrupt(listid, pc, atTicks); });
+		return true;
+	}
 	GeInterruptData intrdata;
 	intrdata.listid = listid;
 	intrdata.pc = pc;
@@ -599,6 +612,7 @@ static int sceGeUnsetCallback(u32 cbID) {
 // Points to 512 32-bit words, where we can probably layout the context however we want
 // unless some insane game pokes it and relies on it...
 u32 sceGeSaveContext(u32 ctxAddr) {
+	GeWorker::Barrier("sceGeSaveContext");  // DavPSP GE thread
 	if (gpu->BusyDrawing()) {
 		// Real error code.
 		return hleLogWarning(Log::sceGe, -1, "lists in process, aborting");
@@ -616,6 +630,7 @@ u32 sceGeSaveContext(u32 ctxAddr) {
 }
 
 u32 sceGeRestoreContext(u32 ctxAddr) {
+	GeWorker::Barrier("sceGeRestoreContext");  // DavPSP GE thread
 	if (gpu->BusyDrawing()) {
 		return hleLogWarning(Log::sceGe, SCE_KERNEL_ERROR_BUSY, "lists in process, aborting");
 	}
@@ -644,6 +659,7 @@ static int sceGeGetMtx(int type, u32 matrixPtr) {
 }
 
 static u32 sceGeGetCmd(int cmd) {
+	GeWorker::Barrier("sceGeGetCmd");  // DavPSP GE thread
 	if (cmd >= 0 && cmd < (int)ARRAY_SIZE(gstate.cmdmem)) {
 		// Does not mask away the high bits.  But matrix regs don't read back.
 		u32 val = gstate.cmdmem[cmd];

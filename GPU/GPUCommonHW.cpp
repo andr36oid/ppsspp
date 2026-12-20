@@ -485,6 +485,7 @@ void GPUCommonHW::UpdateCmdInfo() {
 }
 
 void GPUCommonHW::SetDisplayFramebuffer(u32 framebuf, u32 stride, GEBufferFormat format) {
+	GeWorker::Barrier("SetDisplayFramebuffer");  // DavPSP GE thread
 	framebufferManager_->SetDisplayFramebuffer(framebuf, stride, format);
 	NotifyDisplay(framebuf, stride, format);
 }
@@ -513,6 +514,7 @@ void GPUCommonHW::PrepareCopyDisplayToOutput(const DisplayLayoutConfig &config) 
 }
 
 void GPUCommonHW::CopyDisplayToOutput(const DisplayLayoutConfig &config) {
+	GeWorker::Barrier("CopyDisplayToOutput");
 	framebufferManager_->CopyDisplayToOutput(config);
 	curFramebufferDirty_ = false;
 }
@@ -530,6 +532,7 @@ bool GPUCommonHW::PresentsToOtherOutput() const {
 }
 
 void GPUCommonHW::DoState(PointerWrap &p) {
+	GeWorker::Barrier("DoState");
 	GPUCommon::DoState(p);
 
 	// None of these are necessary when saving.
@@ -771,6 +774,15 @@ void GPUCommonHW::CheckDepthUsage(VirtualFramebuffer *vfb) {
 }
 
 void GPUCommonHW::InvalidateCache(u32 addr, int size, GPUInvalidationType type) {
+	// DavPSP GE thread: nothing here is read back by the caller, so it runs on the GE thread in order after the
+	// work already posted, without the emulation thread waiting. Same order as with no GE thread: after the lists
+	// enqueued before it, before any later list.
+	if (GeWorker::Enabled() && !GeWorker::OnWorker()) {
+		GeWorker::Queue([this, addr, size, type]() {
+			InvalidateCache(addr, size, type);
+		});
+		return;
+	}
 	if (size > 0)
 		textureCache_->Invalidate(addr, size, type);
 	else
@@ -786,12 +798,14 @@ void GPUCommonHW::InvalidateCache(u32 addr, int size, GPUInvalidationType type) 
 }
 
 bool GPUCommonHW::FramebufferDirty() {
+	GeWorker::Barrier("FramebufferDirty");
 	if (!framebufferManager_)
 		return true;
 	return framebufferManager_->ConsumeDisplayDirty(false);
 }
 
 bool GPUCommonHW::FramebufferReallyDirty() {
+	GeWorker::Barrier("FramebufferReallyDirty");
 	if (!framebufferManager_)
 		return true;
 	return framebufferManager_->ConsumeDisplayDirty(true);
@@ -1621,11 +1635,18 @@ void GPUCommonHW::FlushPendingDrawing() {
 }
 
 u32 GPUCommonHW::DrawSync(int mode) {
+	// DavPSP GE thread: a poll (mode 1) while the GE thread is drawing answers DRAWING without waiting for it.
+	if (mode == 1 && GeWorker::Enabled() && GeWorker::IsBusy()) {
+		gpuStats.perFrame.numDrawSyncs++;
+		return PSP_GE_LIST_DRAWING;
+	}
+	GeWorker::Barrier("DrawSync");
 	drawEngineCommon_->FlushQueuedDepth();
 	return GPUCommon::DrawSync(mode);
 }
 
 int GPUCommonHW::ListSync(int listid, int mode) {
+	GeWorker::Barrier("ListSync");  // DavPSP GE thread
 	drawEngineCommon_->FlushQueuedDepth();
 	return GPUCommon::ListSync(listid, mode);
 }

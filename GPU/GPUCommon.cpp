@@ -1,6 +1,14 @@
 #include "ppsspp_config.h"
 
 #include <algorithm>  // std::remove
+#include <atomic>
+#include <condition_variable>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <mutex>
+#include <thread>
+#include <vector>
 
 #include "Common/Profiler/Profiler.h"
 
@@ -12,10 +20,12 @@
 #include "Common/Serialize/SerializeFuncs.h"
 #include "Common/Serialize/SerializeList.h"
 #include "Common/TimeUtil.h"
+#include "Common/Thread/ThreadUtil.h"
 #include "GPU/GeDisasm.h"
 #include "GPU/GPU.h"
 #include "GPU/GPUCommon.h"
 #include "GPU/GPUState.h"
+#include "GPU/GeWorker.h"
 #include "Core/Config.h"
 #include "Core/Core.h"
 #include "Core/CoreTiming.h"
@@ -40,6 +50,179 @@
 #include "GPU/Debugger/Stepping.h"
 
 bool __KernelIsDispatchEnabled();
+
+// DavPSP: GE thread (see GPU/GeWorker.h).
+namespace GeWorker {
+
+static bool g_enabled;
+static std::mutex g_lock;
+static std::condition_variable g_workCv;
+static std::condition_variable g_idleCv;
+static std::thread g_thread;
+static bool g_running;
+static bool g_quit;
+static std::deque<std::function<void()>> g_jobs;  // run in order
+static std::atomic<int> g_jobsPending{ 0 };        // g_jobs.size(), read by the spinning worker without g_lock
+static std::atomic<bool> g_busy{ false };          // jobs queued or running
+static bool g_workerSleeping;                      // g_lock
+static thread_local bool t_onWorker;
+
+// Before sleeping, the worker spins this long for the next job: waking it costs more than the work of most stall
+// updates (Dante's Inferno ~6800 updates/s, Crisis Core ~10800/s).
+static constexpr int SPIN_US = 300;
+
+static std::mutex g_deferLock;
+static std::vector<std::function<void()>> g_deferred;
+static std::atomic<bool> g_hasDeferred{ false };
+static std::atomic<int> g_deferOutstanding{ 0 };  // deferred calls not yet finished on the emulation thread
+
+void Configure(bool vulkan) {
+	// andr36oid: option GeThread ([Graphics], off by default). Not exact: the game sees host-dependent GE timing.
+	g_enabled = vulkan && g_Config.bGeThread;
+}
+
+bool Enabled() {
+	return g_enabled;
+}
+
+static inline void CpuRelax() {
+#if defined(__aarch64__)
+	__asm__ __volatile__("yield");
+#endif
+}
+
+static void WorkerMain() {
+	SetCurrentThreadName("GeThread");
+	t_onWorker = true;
+	std::unique_lock<std::mutex> lk(g_lock);
+	while (true) {
+		if (g_jobs.empty() && !g_quit) {
+			lk.unlock();
+			const double until = time_now_d() + SPIN_US * 0.000001;
+			int n = 0;
+			while (g_jobsPending.load(std::memory_order_acquire) == 0) {
+				CpuRelax();
+				if ((++n & 63) == 0 && time_now_d() >= until)
+					break;
+			}
+			lk.lock();
+		}
+		g_workerSleeping = true;
+		g_workCv.wait(lk, [] { return !g_jobs.empty() || g_quit; });
+		g_workerSleeping = false;
+		if (g_jobs.empty())
+			break;
+		std::function<void()> job = std::move(g_jobs.front());
+		g_jobs.pop_front();
+		g_jobsPending.fetch_sub(1, std::memory_order_release);
+		lk.unlock();
+		job();
+		lk.lock();
+		if (g_jobs.empty()) {
+			g_busy.store(false, std::memory_order_release);
+			g_idleCv.notify_all();
+		}
+	}
+	lk.unlock();
+}
+
+// g_lock held: starts the thread if needed and appends a job.
+static void PushLocked(std::function<void()> &&job) {
+	if (!g_running) {
+		g_quit = false;
+		g_thread = std::thread(&WorkerMain);
+		g_running = true;
+	}
+	g_jobs.push_back(std::move(job));
+	g_jobsPending.fetch_add(1, std::memory_order_release);
+	g_busy.store(true, std::memory_order_release);
+	if (g_workerSleeping)
+		g_workCv.notify_one();
+}
+
+void Post(void (*fn)(void *ctx, uint64_t ticks), void *ctx, uint64_t ticks) {
+	{
+		std::lock_guard<std::mutex> lk(g_lock);
+		PushLocked([fn, ctx, ticks]() { fn(ctx, ticks); });
+	}
+}
+
+void Queue(std::function<void()> fn) {
+	{
+		std::lock_guard<std::mutex> lk(g_lock);
+		PushLocked(std::move(fn));
+	}
+}
+
+void WaitIdle() {
+	if (!g_busy.load(std::memory_order_acquire))
+		return;
+	std::unique_lock<std::mutex> lk(g_lock);
+	g_idleCv.wait(lk, [] { return !g_busy.load(std::memory_order_acquire); });
+}
+
+bool IsBusy() {
+	return g_busy.load(std::memory_order_acquire);
+}
+
+bool OnWorker() {
+	return t_onWorker;
+}
+
+void Defer(std::function<void()> fn) {
+	std::lock_guard<std::mutex> guard(g_deferLock);
+	g_deferred.push_back(std::move(fn));
+	g_deferOutstanding.fetch_add(1, std::memory_order_release);
+	g_hasDeferred.store(true, std::memory_order_release);
+}
+
+void DrainDeferred() {
+	if (!g_hasDeferred.load(std::memory_order_acquire))
+		return;
+	std::vector<std::function<void()>> calls;
+	{
+		std::lock_guard<std::mutex> guard(g_deferLock);
+		calls.swap(g_deferred);
+		g_hasDeferred.store(false, std::memory_order_release);
+	}
+	for (auto &fn : calls) {
+		fn();
+		g_deferOutstanding.fetch_sub(1, std::memory_order_release);
+	}
+}
+
+bool HasDeferred() {
+	return g_deferOutstanding.load(std::memory_order_acquire) > 0;
+}
+
+void Barrier(const char *who) {
+	if (!g_enabled || t_onWorker)
+		return;
+	WaitIdle();
+	DrainDeferred();
+}
+
+void Stop() {
+	std::unique_lock<std::mutex> lk(g_lock);
+	if (!g_running)
+		return;
+	g_idleCv.wait(lk, [] { return !g_busy.load(std::memory_order_acquire); });
+	g_quit = true;
+	g_workCv.notify_one();
+	lk.unlock();
+	g_thread.join();
+	lk.lock();
+	g_running = false;
+	g_quit = false;
+	lk.unlock();
+	// Calls deferred by the last work would schedule CoreTiming events after shutdown: drop them.
+	std::lock_guard<std::mutex> guard(g_deferLock);
+	g_deferOutstanding.fetch_sub((int)g_deferred.size(), std::memory_order_release);
+	g_deferred.clear();
+	g_hasDeferred.store(false, std::memory_order_release);
+}
+
+}  // namespace GeWorker
 
 void GPUCommon::Flush() {
 	if (drawEngineCommon_->HasQueuedDraws()) {
@@ -100,6 +283,7 @@ void GPUCommon::EndHostFrame() {
 }
 
 void GPUCommon::Reinitialize() {
+	GeWorker::Barrier("Reinitialize");  // DavPSP GE thread
 	memset(dls, 0, sizeof(dls));
 	for (int i = 0; i < DisplayListMaxCount; ++i) {
 		dls[i].state = PSP_GE_DL_STATE_NONE;
@@ -335,6 +519,7 @@ void GPUCommon::PopDLQueue() {
 }
 
 bool GPUCommon::BusyDrawing() {
+	GeWorker::Barrier("BusyDrawing");
 	// This is about whether the GE is executing right now, not whether lists are queued.  It's
 	// stopped for the duration of a finish callback, and of a signal callback unless that's a
 	// CONTINUE one, which the GE doesn't wait for.  sceGeSaveContext works fine from those.
@@ -354,18 +539,22 @@ bool GPUCommon::BusyDrawing() {
 }
 
 void GPUCommon::NotifyConfigChanged() {
+	GeWorker::Barrier("NotifyConfigChanged");
 	configChanged_ = true;
 }
 
 void GPUCommon::NotifyRenderResized(const DisplayLayoutConfig &config) {
+	GeWorker::Barrier("NotifyRenderResized");
 	renderResized_ = true;
 }
 
 void GPUCommon::NotifyDisplayResized() {
+	GeWorker::Barrier("NotifyDisplayResized");
 	displayResized_ = true;
 }
 
 void GPUCommon::DumpNextFrame() {
+	GeWorker::Barrier("DumpNextFrame");
 	dumpNextFrame_ = true;
 }
 
@@ -462,6 +651,7 @@ int GPUCommon::ListSync(int listid, int mode) {
 }
 
 int GPUCommon::GetStack(int index, u32 stackPtr) {
+	GeWorker::Barrier("GetStack");  // DavPSP GE thread
 	if (!currentList) {
 		// Seems like it doesn't return an error code?
 		return 0;
@@ -494,6 +684,7 @@ static void CopyMatrix24(u32_le *result, const float *mtx, u32 count, u32 cmdbit
 }
 
 bool GPUCommon::GetMatrix24(GEMatrixType type, u32_le *result, u32 cmdbits) {
+	GeWorker::Barrier("GetMatrix24");  // DavPSP GE thread
 	switch (type) {
 	case GE_MTX_BONE0:
 	case GE_MTX_BONE1:
@@ -524,6 +715,7 @@ bool GPUCommon::GetMatrix24(GEMatrixType type, u32_le *result, u32 cmdbits) {
 }
 
 void GPUCommon::ResetMatrices() {
+	GeWorker::Barrier("ResetMatrices");
 	// This means we restored a context, so update the visible matrix data.
 	CopyMatricesToVisible();
 
@@ -548,6 +740,7 @@ void GPUCommon::CopyMatricesToVisible() {
 }
 
 u32 GPUCommon::EnqueueList(u32 listpc, u32 stall, int subIntrBase, PSPPointer<PspGeListArgs> args, bool head, bool *runList) {
+	GeWorker::Barrier("EnqueueList");  // DavPSP GE thread
 	*runList = false;
 
 	// TODO Check the stack values in missing arg and ajust the stack depth
@@ -623,6 +816,7 @@ u32 GPUCommon::EnqueueList(u32 listpc, u32 stall, int subIntrBase, PSPPointer<Ps
 	dl.startpc = listpc & 0x0FFFFFFF;
 	dl.pc = listpc & 0x0FFFFFFF;
 	dl.stall = stall & 0x0FFFFFFF;
+	lastStall_[id] = dl.stall;
 	dl.subIntrBase = std::max(subIntrBase, -1);
 	dl.stackptr = 0;
 	dl.signal = PSP_GE_SIGNAL_NONE;
@@ -676,6 +870,7 @@ u32 GPUCommon::EnqueueList(u32 listpc, u32 stall, int subIntrBase, PSPPointer<Ps
 }
 
 u32 GPUCommon::DequeueList(int listid) {
+	GeWorker::Barrier("DequeueList");  // DavPSP GE thread
 	if (listid < 0 || listid >= DisplayListMaxCount || dls[listid].state == PSP_GE_DL_STATE_NONE)
 		return SCE_KERNEL_ERROR_INVALID_ID;
 
@@ -699,7 +894,12 @@ u32 GPUCommon::DequeueList(int listid) {
 	return 0;
 }
 
+// DavPSP GE thread: a list continuation that releases at most this many bytes of commands runs on the emulation
+// thread (see UpdateStall).
+static constexpr u32 STALL_INLINE_MAX_BYTES = 512;
+
 u32 GPUCommon::UpdateStall(int listid, u32 newstall, bool *runList) {
+	GeWorker::Barrier("UpdateStall");  // DavPSP GE thread
 	*runList = false;
 	if (listid < 0 || listid >= DisplayListMaxCount || dls[listid].state == PSP_GE_DL_STATE_NONE)
 		return SCE_KERNEL_ERROR_INVALID_ID;
@@ -710,6 +910,19 @@ u32 GPUCommon::UpdateStall(int listid, u32 newstall, bool *runList) {
 	// The GE fetches whole words, and an unaligned stall would never equal the PC.
 	dl.stall = newstall & 0x0FFFFFFC;
 
+	// DavPSP GE thread: the barrier above left the GE thread idle. A small release (a few commands, e.g. Crisis Core:
+	// ~8500 updates/s of ~40 bytes) continues on the emulation thread: posting it to the GE thread cost more in wake-up
+	// and hand-back than the work. Larger releases, the list's first update and wrapped stalls go to the GE thread.
+	if (GeWorker::Enabled() && !GeWorker::OnWorker()) {
+		const u32 prevStall = lastStall_[listid];
+		const u32 newStall = dl.stall;
+		runStallInline_ = prevStall != 0 && newStall >= prevStall && newStall - prevStall <= STALL_INLINE_MAX_BYTES &&
+			(newStall == prevStall || Memory::IsValidRange(prevStall, newStall - prevStall));
+	} else {
+		runStallInline_ = false;
+	}
+	lastStall_[listid] = dl.stall;
+
 	gpuStats.perFrame.numUpdateStall++;
 
 	*runList = true;
@@ -717,6 +930,7 @@ u32 GPUCommon::UpdateStall(int listid, u32 newstall, bool *runList) {
 }
 
 u32 GPUCommon::Continue(bool *runList) {
+	GeWorker::Barrier("Continue");
 	*runList = false;
 	if (!currentList)
 		return 0;
@@ -760,6 +974,7 @@ u32 GPUCommon::Continue(bool *runList) {
 }
 
 u32 GPUCommon::Break(int mode) {
+	GeWorker::Barrier("Break");  // DavPSP GE thread
 	if (mode < 0 || mode > 1)
 		return SCE_KERNEL_ERROR_INVALID_MODE;
 
@@ -827,6 +1042,7 @@ u32 GPUCommon::Break(int mode) {
 }
 
 void GPUCommon::PSPFrame() {
+	GeWorker::Barrier("PSPFrame");
 	immCount_ = 0;
 	DecimateVideos();
 	if (dumpNextFrame_) {
@@ -901,6 +1117,7 @@ void GPUCommon::UpdatePC(u32 currentPC, u32 newPC) {
 }
 
 void GPUCommon::ReapplyGfxState() {
+	GeWorker::Barrier("ReapplyGfxState");  // DavPSP GE thread
 	// The commands are embedded in the command memory so we can just reexecute the words. Convenient.
 	// To be safe we pass 0xFFFFFFFF as the diff.
 
@@ -937,11 +1154,13 @@ void GPUCommon::ReapplyGfxState() {
 }
 
 uint32_t GPUCommon::SetAddrTranslation(uint32_t value) {
+	GeWorker::Barrier("SetAddrTranslation");  // DavPSP GE thread
 	std::swap(edramTranslation_, value);
 	return value;
 }
 
 uint32_t GPUCommon::GetAddrTranslation() {
+	GeWorker::Barrier("GetAddrTranslation");  // DavPSP GE thread
 	return edramTranslation_;
 }
 
@@ -952,9 +1171,32 @@ inline void GPUCommon::UpdateState(GPURunState state) {
 }
 
 // This is now called when coreState == CORE_RUNNING_GE, in addition to from the various sceGe commands.
+static void RunDLQueueOnGeThread(void *ctx, uint64_t ticks) {
+	((GPUCommon *)ctx)->ProcessDLQueueImpl(ticks);
+}
+
+// This is now called when coreState == CORE_RUNNING_GE, in addition to from the various sceGe commands.
+// DavPSP: with the GE thread on, the work is posted to it (see GPU/GeWorker.h), except while debugging or recording.
 DLResult GPUCommon::ProcessDLQueue() {
+	if (GeWorker::Enabled() && !GeWorker::OnWorker()) {
+		GeWorker::Barrier("ProcessDLQueue");
+		if (runStallInline_) {
+			// Continuation after a small sceGeListUpdateStallAddr release (see UpdateStall): run here, the GE thread is idle.
+			runStallInline_ = false;
+			return ProcessDLQueueImpl(CoreTiming::GetTicks(currentMIPS));
+		}
+		if (!resumingFromDebugBreak_ && !ShouldSplitOverGe() && !recorder_.IsActive() && !dumpNextFrame_ && !dumpThisFrame_) {
+			GeWorker::Post(&RunDLQueueOnGeThread, this, CoreTiming::GetTicks(currentMIPS));
+			return DLResult::Done;
+		}
+		return ProcessDLQueueImpl(CoreTiming::GetTicks(currentMIPS));
+	}
+	return ProcessDLQueueImpl(CoreTiming::GetTicks(currentMIPS));
+}
+
+DLResult GPUCommon::ProcessDLQueueImpl(u64 ticks) {
 	if (!resumingFromDebugBreak_) {
-		startingTicks = CoreTiming::GetTicks(currentMIPS);
+		startingTicks = ticks;
 		cyclesExecuted = 0;
 
 		// Still busy with earlier work (e.g. the part of a list before its stall address): run the
@@ -2169,10 +2411,12 @@ void GPUCommon::WaitForSubmittedDepth() {
 }
 
 void GPUCommon::InterruptStart(int listid) {
+	GeWorker::Barrier("InterruptStart");  // DavPSP GE thread
 	interruptRunning = true;
 }
 
 void GPUCommon::InterruptEnd(int listid) {
+	GeWorker::Barrier("InterruptEnd");  // DavPSP GE thread
 	interruptRunning = false;
 	isbreak = false;
 
@@ -2206,6 +2450,7 @@ void GPUCommon::InterruptEnd(int listid) {
 
 // TODO: Maybe cleaner to keep this in GE and trigger the clear directly?
 void GPUCommon::SyncEnd(GPUSyncType waitType, int listid, bool wokeThreads) {
+	GeWorker::Barrier("SyncEnd");  // DavPSP GE thread
 	if (waitType == GPU_SYNC_DRAW && wokeThreads)
 	{
 		for (int i = 0; i < DisplayListMaxCount; ++i) {
@@ -2652,6 +2897,7 @@ void GPUCommon::NotifyVideoCopy(u32 dest, u32 src, int size) {
 }
 
 bool GPUCommon::PerformMemoryCopy(u32 dest, u32 src, int size, GPUCopyFlag flags) {
+	GeWorker::Barrier("PerformMemoryCopy");
 	PROFILE_THIS_SCOPE("gpu_memcpy");
 	if (size == 0) {
 		_dbg_assert_msg_(false, "Zero-sized PerformMemoryCopy: %08x -> %08x, size %d (flag: %d)", src, dest, size, (int)flags);
@@ -2701,6 +2947,7 @@ bool GPUCommon::PerformMemoryCopy(u32 dest, u32 src, int size, GPUCopyFlag flags
 }
 
 bool GPUCommon::PerformMemorySet(u32 dest, u8 v, int size) {
+	GeWorker::Barrier("PerformMemorySet");
 	PROFILE_THIS_SCOPE("gpu_memset");
 	if (size == 0) {
 		_dbg_assert_msg_(false, "Zero-sized PerformMemorySet: %08x, value %02x, size %d", dest, v, size);
@@ -2744,6 +2991,7 @@ bool GPUCommon::PerformDelayedReadbackToMemory(u32 dest, int size) {
 }
 
 bool GPUCommon::PerformReadbackToMemory(u32 dest, int size) {
+	GeWorker::Barrier("PerformReadbackToMemory");  // DavPSP GE thread
 	if (Memory::IsVRAMAddress(dest)) {
 		return PerformMemoryCopy(dest, dest, size, GPUCopyFlag::FORCE_DST_MATCH_MEM);
 	}
@@ -2751,6 +2999,7 @@ bool GPUCommon::PerformReadbackToMemory(u32 dest, int size) {
 }
 
 bool GPUCommon::PerformWriteColorFromMemory(u32 dest, int size) {
+	GeWorker::Barrier("PerformWriteColorFromMemory");
 	PROFILE_THIS_SCOPE("gpu_upload");
 	if (Memory::IsVRAMAddress(dest)) {
 		recorder_.NotifyUpload(dest, size);
@@ -2760,6 +3009,7 @@ bool GPUCommon::PerformWriteColorFromMemory(u32 dest, int size) {
 }
 
 void GPUCommon::PerformWriteFormattedFromMemory(u32 addr, int size, int frameWidth, GEBufferFormat format, int rectWidth) {
+	GeWorker::Barrier("PerformWriteFormattedFromMemory");
 	NoteVideoRange(addr, (u32)size, (u32)(rectWidth * BufferFormatBytesPerPixel(format)));
 	bool rectWritten = false;
 	if (Memory::IsVRAMAddress(addr)) {
@@ -2771,6 +3021,7 @@ void GPUCommon::PerformWriteFormattedFromMemory(u32 addr, int size, int frameWid
 }
 
 void GPUCommon::PerformWriteRectFromMemory(u32 addr, int stride, int width, int height, GEBufferFormat format) {
+	GeWorker::Barrier("PerformWriteRectFromMemory");
 	const int bpp = BufferFormatBytesPerPixel(format);
 	if (Memory::IsVRAMAddress(addr) && framebufferManager_) {
 		framebufferManager_->WriteRectFromMemory(addr, height * stride * bpp, stride, format, width);
@@ -2786,6 +3037,7 @@ bool GPUCommon::PerformReadbackStencilToMemory(u32 dest, int size) {
 }
 
 bool GPUCommon::PerformWriteStencilFromMemory(u32 dest, int size, WriteStencil flags) {
+	GeWorker::Barrier("PerformWriteStencilFromMemory");  // DavPSP GE thread
 	if (framebufferManager_->MayIntersectFramebufferColor(dest)) {
 		framebufferManager_->PerformWriteStencilFromMemory(dest, size, flags);
 		return true;
