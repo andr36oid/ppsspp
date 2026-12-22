@@ -17,6 +17,7 @@
 
 #pragma once
 
+#include <memory>
 #include <vector>
 
 #include "Common/CommonTypes.h"
@@ -30,6 +31,8 @@
 
 class VertexDecoder;
 struct DepthDraw;
+struct DepthScreenVerts;
+class DepthRasterThread;
 
 enum {
 	VERTEX_BUFFER_MAX = 65536,
@@ -164,7 +167,17 @@ public:
 		return decoded_ + 12 * 65536;
 	}
 
+	// Draws everything queued for the depth raster. On return the depth buffer in VRAM is up to date.
 	void FlushQueuedDepth();
+	// The same for when rendering moves to another framebuffer. If the depth raster has its own thread, it goes on
+	// drawing. Whatever looks at the depth buffer later has to call one of the other functions first.
+	void FlushQueuedDepthOnSwitch();
+	// Draws still queued no longer refer to vertices and indices in PSP memory on return.
+	void DetachQueuedDepth();
+	// Waits until the thread of the depth raster, if there is one, has nothing left to do. The second one only if it
+	// may write to the range.
+	void WaitForDepthRaster();
+	void WaitForDepthRaster(u32 addr, u32 bytes);
 
 protected:
 	virtual bool UpdateUseHWTessellation(bool enabled) const { return enabled; }
@@ -179,7 +192,7 @@ protected:
 
 	void InitDepthRaster();
 	void ShutdownDepthRaster();
-	void DepthRasterSubmitRaw(GEPrimitiveType prim, const VertexDecoder *dec, uint32_t vertTypeID, int vertexCount);
+	void DepthRasterSubmitRaw(GEPrimitiveType prim, const VertexDecoder *dec, uint32_t vertTypeID, int vertexCount, bool indexed);
 	void DepthRasterPredecoded(GEPrimitiveType prim, const void *inVerts, int numDecoded, const VertexDecoder *dec, int vertexCount);
 	bool CalculateDepthDraw(DepthDraw *draw, GEPrimitiveType prim, int vertexCount);
 
@@ -237,8 +250,8 @@ protected:
 	}
 
 	inline bool CollectedPureDraw() const {
-		// TODO: Do something faster.
-		if (useDepthRaster_) {
+		// TODO: Do something faster. The depth raster thread generates its own indices.
+		if (useDepthRaster_ && !depthThread_) {
 			return false;
 		}
 
@@ -364,13 +377,16 @@ protected:
 	bool useDepthRaster_ = false;
 
 	float *depthTransformed_ = nullptr;
-	int *depthScreenVerts_ = nullptr;
+	DepthScreenVerts *depthScreenVerts_ = nullptr;
 	uint16_t *depthIndices_ = nullptr;
 
 	// Queue
 	int depthVertexCount_ = 0;
 	int depthIndexCount_ = 0;
 	std::vector<DepthDraw> depthDraws_;
+
+	// If set, draws are queued there instead.
+	std::unique_ptr<DepthRasterThread> depthThread_;
 
 	double rasterTimeStart_ = 0.0;
 };

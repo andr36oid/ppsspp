@@ -1913,6 +1913,12 @@ if(WIN32)
 	list(APPEND GPU_IMPLS ${GPU_D3D9} ${GPU_D3D11})
 endif()
 
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+	# Few games use the depth raster. If a profile was recorded without one of them, it would be built for size and
+	# take half as long again.
+	set_source_files_properties(GPU/Common/DepthRaster.cpp PROPERTIES COMPILE_OPTIONS "-fno-profile-instr-use")
+endif()
+
 set(GPU_SOURCES
 	${GPU_IMPLS}
 	${GPU_NEON}

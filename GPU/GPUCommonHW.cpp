@@ -976,7 +976,7 @@ void GPUCommonHW::Execute_Prim(u32 op, u32 diff) {
 	}
 
 	if (changed) {
-		drawEngineCommon_->FlushQueuedDepth();
+		drawEngineCommon_->FlushQueuedDepthOnSwitch();
 	}
 
 	if (gstate_c.dirty & DIRTY_VERTEXSHADER_STATE) {
@@ -1311,7 +1311,7 @@ void GPUCommonHW::Execute_Bezier(u32 op, u32 diff) {
 	bool changed;
 	VirtualFramebuffer *vfb = framebufferManager_->SetRenderFrameBuffer(gstate_c.IsDirty(DIRTY_FRAMEBUF), gstate_c.skipDrawReason, &changed);
 	if (changed) {
-		drawEngineCommon_->FlushQueuedDepth();
+		drawEngineCommon_->FlushQueuedDepthOnSwitch();
 	}
 	if (gstate_c.skipDrawReason & (SKIPDRAW_SKIPFRAME | SKIPDRAW_NON_DISPLAYED_FB)) {
 		// TODO: Should this eat some cycles?  Probably yes.  Not sure if important.
@@ -1387,7 +1387,7 @@ void GPUCommonHW::Execute_Spline(u32 op, u32 diff) {
 	bool changed;
 	VirtualFramebuffer *vfb = framebufferManager_->SetRenderFrameBuffer(gstate_c.IsDirty(DIRTY_FRAMEBUF), gstate_c.skipDrawReason, &changed);
 	if (changed) {
-		drawEngineCommon_->FlushQueuedDepth();
+		drawEngineCommon_->FlushQueuedDepthOnSwitch();
 	}
 	if (gstate_c.skipDrawReason & (SKIPDRAW_SKIPFRAME | SKIPDRAW_NON_DISPLAYED_FB)) {
 		// TODO: Should this eat some cycles?  Probably yes.  Not sure if important.
@@ -1460,6 +1460,8 @@ void GPUCommonHW::Execute_Spline(u32 op, u32 diff) {
 void GPUCommonHW::Execute_BlockTransferStart(u32 op, u32 diff) {
 	drawEngineCommon_->FlushQueuedDepth();
 	Flush();
+	// The transfer may overwrite the vertices of draws that the flush added.
+	drawEngineCommon_->DetachQueuedDepth();
 
 	PROFILE_THIS_SCOPE("block");  // don't include the flush in the profile, would be misleading.
 

@@ -1282,6 +1282,8 @@ void GPUCommon::Execute_End(u32 op, u32 diff) {
 	if (flushOnParams_) {
 		drawEngineCommon_->FlushQueuedDepth();
 		Flush();
+		// The game may now hear that the list is done and reuse the memory of its vertices.
+		drawEngineCommon_->DetachQueuedDepth();
 	}
 
 	const u32 prev = Memory::ReadUnchecked_U32(currentList->pc - 4);
@@ -2194,8 +2196,13 @@ void GPUCommon::DoBlockTransfer(u32 skipDrawReason) {
 	cyclesExecuted += ((height * width * bpp) * 16) / 10;
 }
 
+void GPUCommon::FinishBackgroundWork() {
+	drawEngineCommon_->WaitForDepthRaster();
+}
+
 bool GPUCommon::PerformMemoryCopy(u32 dest, u32 src, int size, GPUCopyFlag flags) {
 	GeWorker::Barrier("PerformMemoryCopy");  // DavPSP GE thread
+	drawEngineCommon_->WaitForDepthRaster();
 	/*
 	// TODO: Should add this. But let's do it after the 1.18 release.
 	if (dest == 0 || src == 0) {
@@ -2237,6 +2244,7 @@ bool GPUCommon::PerformMemoryCopy(u32 dest, u32 src, int size, GPUCopyFlag flags
 
 bool GPUCommon::PerformMemorySet(u32 dest, u8 v, int size) {
 	GeWorker::Barrier("PerformMemorySet");  // DavPSP GE thread
+	drawEngineCommon_->WaitForDepthRaster();
 	// This may indicate a memset, usually to 0, of a framebuffer.
 	if (framebufferManager_->MayIntersectFramebufferColor(dest)) {
 		Memory::Memset(dest, v, size, "GPUMemset");

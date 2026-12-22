@@ -293,7 +293,7 @@ void DrawEngineDX9::Flush() {
 			}
 		}
 		if (useDepthRaster_) {
-			DepthRasterSubmitRaw(prim, dec_, dec_->VertexType(), vertexCount);
+			DepthRasterSubmitRaw(prim, dec_, dec_->VertexType(), vertexCount, useElements);
 		}
 	} else {
 		const VertexDecoder *swDec = dec_;

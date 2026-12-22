@@ -461,10 +461,17 @@ TexCacheEntry *TextureCacheCommon::SetTexture() {
 	int bufw = GetTextureBufw(0, texaddr, texFormat);
 	u8 maxLevel = gstate.getTextureMaxLevel();
 
-	u32 minihash = MiniHash((const u32 *)Memory::GetPointerUnchecked(texaddr));
-
 	TexCache::iterator entryIter = cache_.find(cachekey);
 	TexCacheEntry *entry = nullptr;
+
+	// Only read memory once we know that the texture comes from there and not from a framebuffer. The depth raster may
+	// still be drawing there. If it is, this waits, also for the hashing and decoding later on.
+	auto readMinihash = [&]() {
+		framebufferManager_->WaitForDepthRaster(texaddr, (textureBitsPerPixel[texFormat] * bufw * ((gstate.getTextureHeight(0) + 7) & ~7)) / 8);
+		return MiniHash((const u32 *)Memory::GetPointerUnchecked(texaddr));
+	};
+	const bool inCache = entryIter != cache_.end();
+	u32 minihash = inCache ? readMinihash() : 0;
 
 	// Note: It's necessary to reset needshadertexclamp, for otherwise DIRTY_TEXCLAMP won't get set later.
 	// Should probably revisit how this works..
@@ -653,6 +660,9 @@ TexCacheEntry *TextureCacheCommon::SetTexture() {
 	}
 
 	// Didn't match a framebuffer, keep going.
+	if (!inCache) {
+		minihash = readMinihash();
+	}
 
 	if (!entry) {
 		VERBOSE_LOG(Log::G3D, "No texture in cache for %08x, decoding...", texaddr);
@@ -1453,6 +1463,7 @@ void TextureCacheCommon::LoadClut(u32 clutAddr, u32 loadBytes, GPURecord::Record
 	// It's possible for a game to load CLUT outside valid memory without crashing, should result in zeroes.
 	u32 bytes = Memory::ValidSize(clutAddr, loadBytes);
 	_assert_(bytes <= 2048);
+	framebufferManager_->WaitForDepthRaster(clutAddr, bytes);
 	bool performDownload = PSP_CoreParameter().compat.flags().AllowDownloadCLUT;
 	if (recorder->IsActive())
 		performDownload = true;

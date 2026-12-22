@@ -328,6 +328,8 @@ public:
 		}
 	}
 	void SetDepthFrameBuffer(bool isClearingDepth);
+	// See DrawEngineCommon. Call before the GE reads or writes PSP memory that may be a depth buffer.
+	void WaitForDepthRaster(u32 addr, u32 bytes);
 
 	void RebindFramebuffer(const char *tag);
 	std::vector<const VirtualFramebuffer *> GetFramebufferList() const;

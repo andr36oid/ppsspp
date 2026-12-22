@@ -646,6 +646,7 @@ void FramebufferManagerCommon::SetDepthFrameBuffer(bool isClearingDepth) {
 		if (newlyUsingDepth && draw_->GetDeviceCaps().fragmentShaderDepthWriteSupported) {
 			// Sanity check the depth buffer pointer.
 			if (Memory::IsValidRange(currentRenderVfb_->z_address, currentRenderVfb_->width * 2)) {
+				drawEngine_->WaitForDepthRaster(currentRenderVfb_->z_address, currentRenderVfb_->width * 2);
 				const u16 *src = (const u16 *)Memory::GetPointerUnchecked(currentRenderVfb_->z_address);
 				DrawPixels(currentRenderVfb_, 0, 0, (const u8 *)src, GE_FORMAT_DEPTH16, currentRenderVfb_->z_stride, currentRenderVfb_->width, currentRenderVfb_->height, RASTER_DEPTH, "Depth Upload");
 			}
@@ -2496,6 +2497,7 @@ void FramebufferManagerCommon::ApplyClearToMemory(int x1, int y1, int x2, int y2
 
 	u8 *addr = Memory::GetPointerWriteUnchecked(gstate.getFrameBufAddress());
 	const int bpp = BufferFormatBytesPerPixel(gstate_c.framebufFormat);
+	drawEngine_->WaitForDepthRaster(gstate.getFrameBufAddress(), gstate.FrameBufStride() * y2 * bpp);
 
 	u32 clearBits = clearColor;
 	if (bpp == 2) {
@@ -3154,6 +3156,7 @@ void FramebufferManagerCommon::ReadbackFramebuffer(VirtualFramebuffer *vfb, int 
 		return;
 	}
 
+	drawEngine_->WaitForDepthRaster(fb_address + dstByteOffset, dstSize);
 	u8 *destPtr = Memory::GetPointerWriteUnchecked(fb_address + dstByteOffset);
 
 	// We always need to convert from the framebuffer native format.
@@ -3231,6 +3234,10 @@ void FramebufferManagerCommon::ReadFramebufferToMemory(VirtualFramebuffer *vfb, 
 	RebindFramebuffer("RebindFramebuffer - ReadFramebufferToMemory");
 }
 
+void FramebufferManagerCommon::WaitForDepthRaster(u32 addr, u32 bytes) {
+	drawEngine_->WaitForDepthRaster(addr, bytes);
+}
+
 void FramebufferManagerCommon::FlushBeforeCopy() {
 	drawEngine_->FlushQueuedDepth();
 	// Flush anything not yet drawn before blitting, downloading, or uploading.
@@ -3243,6 +3250,8 @@ void FramebufferManagerCommon::FlushBeforeCopy() {
 		bool changed;
 		SetRenderFrameBuffer(gstate_c.IsDirty(DIRTY_FRAMEBUF), gstate_c.skipDrawReason, &changed);
 		drawEngine_->Flush();
+		// The copy may overwrite the vertices.
+		drawEngine_->DetachQueuedDepth();
 	}
 }
 

@@ -897,9 +897,6 @@ bool DrawEngineCommon::DescribeCodePtr(const u8 *ptr, std::string &name) const {
 enum {
 	DEPTH_TRANSFORMED_MAX_VERTS = VERTEX_BUFFER_MAX,
 	DEPTH_TRANSFORMED_BYTES = DEPTH_TRANSFORMED_MAX_VERTS * 4 * sizeof(float),
-	DEPTH_SCREENVERTS_COMPONENT_COUNT = VERTEX_BUFFER_MAX,
-	DEPTH_SCREENVERTS_COMPONENT_BYTES = DEPTH_SCREENVERTS_COMPONENT_COUNT * sizeof(int) + 384,
-	DEPTH_SCREENVERTS_TOTAL_BYTES = DEPTH_SCREENVERTS_COMPONENT_BYTES * 3,
 	DEPTH_INDEXBUFFER_BYTES = DEPTH_TRANSFORMED_MAX_VERTS * 3 * sizeof(uint16_t),  // hmmm
 };
 
@@ -909,6 +906,7 @@ enum {
 // depthScreenVerts_, with x, y and z separated into different part of the array.
 // (Alternatively, if drawing rectangles, they're just added linearly).
 // After that, we send these groups out for SIMD setup and rasterization.
+// With depthThread_, all of this happens on that thread.
 void DrawEngineCommon::InitDepthRaster() {
 	switch ((DepthRasterMode)g_Config.iDepthRasterMode) {
 	case DepthRasterMode::DEFAULT:
@@ -922,24 +920,33 @@ void DrawEngineCommon::InitDepthRaster() {
 		useDepthRaster_ = false;
 	}
 
-	if (useDepthRaster_) {
+	const bool useThread = g_Config.iDepthRasterThread == (int)DepthRasterThreadMode::FORCE_ON ||
+		(g_Config.iDepthRasterThread == (int)DepthRasterThreadMode::DEFAULT && PSP_CoreParameter().compat.flags().SoftwareRasterDepthThread);
+	if (useDepthRaster_ && useThread) {
+		depthThread_ = std::make_unique<DepthRasterThread>();
+	} else if (useDepthRaster_) {
 		depthDraws_.reserve(256);
 		depthTransformed_ = (float *)AllocateMemoryPages(DEPTH_TRANSFORMED_BYTES, MEM_PROT_READ | MEM_PROT_WRITE);
-		depthScreenVerts_ = (int *)AllocateMemoryPages(DEPTH_SCREENVERTS_TOTAL_BYTES, MEM_PROT_READ | MEM_PROT_WRITE);
+		depthScreenVerts_ = (DepthScreenVerts *)AllocateMemoryPages(sizeof(DepthScreenVerts), MEM_PROT_READ | MEM_PROT_WRITE);
 		depthIndices_ = (uint16_t *)AllocateMemoryPages(DEPTH_INDEXBUFFER_BYTES, MEM_PROT_READ | MEM_PROT_WRITE);
 	}
 }
 
 void DrawEngineCommon::ShutdownDepthRaster() {
+	depthThread_.reset();
 	if (depthTransformed_) {
 		FreeMemoryPages(depthTransformed_, DEPTH_TRANSFORMED_BYTES);
 	}
 	if (depthScreenVerts_) {
-		FreeMemoryPages(depthScreenVerts_, DEPTH_SCREENVERTS_TOTAL_BYTES);
+		FreeMemoryPages(depthScreenVerts_, sizeof(DepthScreenVerts));
 	}
 	if (depthIndices_) {
 		FreeMemoryPages(depthIndices_, DEPTH_INDEXBUFFER_BYTES);
 	}
+}
+
+static bool LowQualityDepthRaster() {
+	return g_Config.iDepthRasterMode == (int)DepthRasterMode::LOW_QUALITY;
 }
 
 Mat4F32 ComputeFinalProjMatrix() {
@@ -1025,7 +1032,12 @@ bool DrawEngineCommon::CalculateDepthDraw(DepthDraw *draw, GEPrimitiveType prim,
 	return true;
 }
 
-void DrawEngineCommon::DepthRasterSubmitRaw(GEPrimitiveType prim, const VertexDecoder *dec, uint32_t vertTypeID, int vertexCount) {
+static bool IsInPSPMemory(const void *ptr) {
+	const uintptr_t offset = (uintptr_t)ptr - (uintptr_t)Memory::base;
+	return offset <= 0xFFFFFFFF && Memory::IsValidAddress((u32)offset);
+}
+
+void DrawEngineCommon::DepthRasterSubmitRaw(GEPrimitiveType prim, const VertexDecoder *dec, uint32_t vertTypeID, int vertexCount, bool indexed) {
 	if (!gstate.isModeClear() && (!gstate.isDepthTestEnabled() || !gstate.isDepthWriteEnabled())) {
 		return;
 	}
@@ -1036,15 +1048,71 @@ void DrawEngineCommon::DepthRasterSubmitRaw(GEPrimitiveType prim, const VertexDe
 
 	_dbg_assert_(prim != GE_PRIM_RECTANGLES);
 
-	float worldviewproj[16];
-	ComputeFinalProjMatrix().Store(worldviewproj);
+	if (!indexed) {
+		// CollectedPureDraw, only with depthThread_. It will generate this many indices.
+		vertexCount = 0;
+		for (int i = 0; i < numDrawInds_; i++) {
+			const int count = drawInds_[i].vertexCount;
+			vertexCount += prim == GE_PRIM_TRIANGLE_STRIP ? std::max(count - 2, 0) * 3 : (count + 2) / 3 * 3;
+		}
+		prim = IndexGenerator::GeneralPrim(prim);
+	}
 
 	DepthDraw draw;
 	if (!CalculateDepthDraw(&draw, prim, vertexCount)) {
 		return;
 	}
 
+	float worldviewproj[16];
+	ComputeFinalProjMatrix().Store(worldviewproj);
+
 	TimeCollector collectStat(&gpuStats.msPrepareDepth, coreCollectDebugStats);
+
+	if (depthThread_) {
+		DepthRasterThread::Batch &batch = depthThread_->Add(LowQualityDepthRaster(), coreCollectDebugStats);
+		batch.jobs.emplace_back();
+		DepthRasterThread::Job &job = batch.jobs.back();
+		job.draw = draw;
+		job.raw = true;
+		job.anyIndex = false;
+		job.firstVerts = (int)batch.verts.size();
+		job.firstInds = (int)batch.inds.size();
+		job.vertexStride = dec->VertexSize();
+		job.posOffset = dec->posoff;
+		job.vertTypeID = vertTypeID;
+		memcpy(job.worldviewproj, worldviewproj, sizeof(worldviewproj));
+
+		// Curves and the like come from buffers of ours that will be reused.
+		bool inPSPMemory = true;
+		int numVerts = 0;
+		for (int i = 0; i < numDrawVerts_; i++) {
+			const DeferredVerts &dv = drawVerts_[i];
+			inPSPMemory = inPSPMemory && IsInPSPMemory(dv.verts);
+			// Same limit as below.
+			if (dv.indexUpperBound + 1 - dv.indexLowerBound + numVerts >= DEPTH_TRANSFORMED_MAX_VERTS) {
+				job.anyIndex = true;
+				break;
+			}
+			batch.verts.push_back({ dv.verts, dv.indexLowerBound, dv.indexUpperBound });
+			numVerts += dv.indexUpperBound - dv.indexLowerBound + 1;
+		}
+		for (int i = 0; i < numDrawInds_; i++) {
+			const DeferredInds &di = drawInds_[i];
+			inPSPMemory = inPSPMemory && (di.indexType == (GE_VTYPE_IDX_NONE >> GE_VTYPE_IDX_SHIFT) || IsInPSPMemory(di.inds));
+			batch.inds.push_back({ di.inds, di.vertexCount, (int)(drawVertexOffsets_[di.vertDecodeIndex] + di.offset), di.indexType, (u8)di.prim, di.clockwise });
+		}
+		job.numVerts = (int)batch.verts.size() - job.firstVerts;
+		job.draw.numVertices = numVerts;
+		job.numInds = numDrawInds_;
+		depthThread_->Added();
+		if (!inPSPMemory) {
+			depthThread_->Detach();
+		}
+
+		depthIndexCount_ += vertexCount;
+		depthVertexCount_ += numVerts;
+		return;
+	}
 
 	// Decode.
 	int numDecoded = 0;
@@ -1056,9 +1124,11 @@ void DrawEngineCommon::DepthRasterSubmitRaw(GEPrimitiveType prim, const VertexDe
 			break;
 		}
 		// Decode the verts (and at the same time apply morphing/skinning). Simple.
-		DecodeAndTransformForDepthRaster(depthTransformed_ + (draw.vertexOffset + numDecoded) * 4, worldviewproj, dv.verts, dv.indexLowerBound, dv.indexUpperBound, dec, vertTypeID);
+		DecodeAndTransformForDepthRaster(depthTransformed_ + (draw.vertexOffset + numDecoded) * 4, worldviewproj, dv.verts, dv.indexLowerBound, dv.indexUpperBound, dec->VertexSize(), dec->posoff, vertTypeID);
 		numDecoded += dv.indexUpperBound - dv.indexLowerBound + 1;
 	}
+
+	draw.numVertices = numDecoded;
 
 	// Copy indices.
 	memcpy(depthIndices_ + draw.indexOffset, decIndex_, sizeof(uint16_t) * vertexCount);
@@ -1091,23 +1161,54 @@ void DrawEngineCommon::DepthRasterPredecoded(GEPrimitiveType prim, const void *i
 	// Make sure these have already been indexed away.
 	_dbg_assert_(prim != GE_PRIM_TRIANGLE_STRIP && prim != GE_PRIM_TRIANGLE_FAN);
 
+	if (!dec->throughmode && (dec->VertexType() & (GE_VTYPE_WEIGHT_MASK | GE_VTYPE_MORPHCOUNT_MASK))) {
+		// TODO: Ditch skinned and morphed prims for now since we don't have a fast way to skin without running the full decoder.
+		return;
+	}
+
+	draw.numVertices = numDecoded;
+
+	float *transformed = depthTransformed_ + 4 * draw.vertexOffset;
+	uint16_t *indices = depthIndices_ + draw.indexOffset;
+	DepthRasterThread::Job *job = nullptr;
+	if (depthThread_) {
+		// These don't come straight from PSP memory, so the thread gets copies.
+		DepthRasterThread::Batch &batch = depthThread_->Add(LowQualityDepthRaster(), coreCollectDebugStats);
+		draw.vertexOffset = (int)(batch.transformed.size() / 4);
+		draw.indexOffset = (int)batch.indices.size();
+		// If vertices were left out because there were too many, indices may point anywhere.
+		const bool anyIndex = decodeVertsCounter_ != numDrawVerts_;
+		batch.transformed.resize(batch.transformed.size() + (anyIndex ? DEPTH_TRANSFORMED_MAX_VERTS : numDecoded) * 4);
+		batch.indices.resize(batch.indices.size() + vertexCount);
+		transformed = batch.transformed.data() + draw.vertexOffset * 4;
+		indices = batch.indices.data() + draw.indexOffset;
+		batch.jobs.emplace_back();
+		job = &batch.jobs.back();
+	}
+
+	const int stride = dec->GetDecVtxFmt().stride;
+	const int offset = dec->GetDecVtxFmt().posoff;
 	if (dec->throughmode) {
-		ConvertPredecodedThroughForDepthRaster(depthTransformed_ + 4 * draw.vertexOffset, decoded_, dec, numDecoded);
+		ConvertPredecodedThroughForDepthRaster(transformed, decoded_, stride, offset, numDecoded);
 	} else {
-		if (dec->VertexType() & (GE_VTYPE_WEIGHT_MASK | GE_VTYPE_MORPHCOUNT_MASK)) {
-			return;
-		}
 		float worldviewproj[16];
 		ComputeFinalProjMatrix().Store(worldviewproj);
-		TransformPredecodedForDepthRaster(depthTransformed_ + 4 * draw.vertexOffset, worldviewproj, decoded_, dec, numDecoded);
+		TransformPredecodedForDepthRaster(transformed, worldviewproj, decoded_, stride, offset, numDecoded);
 	}
 
 	// Copy indices.
-	memcpy(depthIndices_ + draw.indexOffset, decIndex_, sizeof(uint16_t) * vertexCount);
+	memcpy(indices, decIndex_, sizeof(uint16_t) * vertexCount);
 
 	// Commit
 	depthIndexCount_ += vertexCount;
 	depthVertexCount_ += numDecoded;
+
+	if (depthThread_) {
+		job->draw = draw;
+		job->raw = false;
+		depthThread_->Added();
+		return;
+	}
 
 	depthDraws_.push_back(draw);
 
@@ -1118,48 +1219,59 @@ void DrawEngineCommon::DepthRasterPredecoded(GEPrimitiveType prim, const void *i
 }
 
 void DrawEngineCommon::FlushQueuedDepth() {
+	if (depthThread_) {
+		depthThread_->Wait();
+		depthIndexCount_ = 0;
+		depthVertexCount_ = 0;
+		return;
+	}
+
 	if (rasterTimeStart_ != 0.0) {
 		gpuStats.msRasterTimeAvailable += time_now_d() - rasterTimeStart_;
 		rasterTimeStart_ = 0.0;
 	}
 
-	const bool collectStats = coreCollectDebugStats;
-	const bool lowQ = g_Config.iDepthRasterMode == (int)DepthRasterMode::LOW_QUALITY;
-
-	for (const auto &draw : depthDraws_) {
-		int *tx = depthScreenVerts_;
-		int *ty = depthScreenVerts_ + DEPTH_SCREENVERTS_COMPONENT_COUNT;
-		float *tz = (float *)(depthScreenVerts_ + DEPTH_SCREENVERTS_COMPONENT_COUNT * 2);
-
-		int outVertCount = 0;
-
-		const float *vertices = depthTransformed_ + 4 * draw.vertexOffset;
-		const uint16_t *indices = depthIndices_ + draw.indexOffset;
-
-		DepthScissor tileScissor = draw.scissor.Tile(0, 1);
-
-		{
-			TimeCollector collectStat(&gpuStats.msCullDepth, collectStats);
-			switch (draw.prim) {
-			case GE_PRIM_RECTANGLES:
-				outVertCount = DepthRasterClipIndexedRectangles(tx, ty, tz, vertices, indices, draw, tileScissor);
-				break;
-			case GE_PRIM_TRIANGLES:
-				outVertCount = DepthRasterClipIndexedTriangles(tx, ty, tz, vertices, indices, draw, tileScissor);
-				break;
-			default:
-				_dbg_assert_(false);
-				break;
-			}
-		}
-		{
-			TimeCollector collectStat(&gpuStats.msRasterizeDepth, collectStats);
-			DepthRasterScreenVerts((uint16_t *)Memory::GetPointerWrite(draw.depthAddr), draw.depthStride, tx, ty, tz, outVertCount, draw, tileScissor, lowQ);
-		}
+	if (depthDraws_.empty()) {
+		return;
 	}
+
+	const bool lowQ = LowQualityDepthRaster();
+	DepthRasterStats stats{};
+	for (const auto &draw : depthDraws_) {
+		DepthRasterDraw((uint16_t *)Memory::GetPointerWrite(draw.depthAddr), depthTransformed_ + 4 * draw.vertexOffset, depthIndices_ + draw.indexOffset, draw, lowQ, depthScreenVerts_, &stats, coreCollectDebugStats);
+	}
+	stats.MoveToGPUStats();
 
 	// Reset queue
 	depthIndexCount_ = 0;
 	depthVertexCount_ = 0;
 	depthDraws_.clear();
+}
+
+void DrawEngineCommon::FlushQueuedDepthOnSwitch() {
+	if (depthThread_) {
+		// Nothing looks at the depth buffer because of this, and the thread already has most of the queue.
+		depthIndexCount_ = 0;
+		depthVertexCount_ = 0;
+	} else {
+		FlushQueuedDepth();
+	}
+}
+
+void DrawEngineCommon::DetachQueuedDepth() {
+	if (depthThread_) {
+		depthThread_->Detach();
+	}
+}
+
+void DrawEngineCommon::WaitForDepthRaster() {
+	if (depthThread_) {
+		depthThread_->Wait();
+	}
+}
+
+void DrawEngineCommon::WaitForDepthRaster(u32 addr, u32 bytes) {
+	if (depthThread_) {
+		depthThread_->BeforeAccess(addr, bytes);
+	}
 }

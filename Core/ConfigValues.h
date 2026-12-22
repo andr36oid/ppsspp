@@ -118,6 +118,12 @@ enum class DepthRasterMode {
 	FORCE_ON = 3,
 };
 
+enum class DepthRasterThreadMode {
+	OFF = 0,
+	DEFAULT = 1,  // Games with the compat flag SoftwareRasterDepthThread.
+	FORCE_ON = 2,
+};
+
 enum class RestoreSettingsBits : int {
 	SETTINGS = 1,
 	CONTROLS = 2,

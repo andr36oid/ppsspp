@@ -285,6 +285,9 @@ public:
 	// If size = -1, invalidate everything.
 	virtual void InvalidateCache(u32 addr, int size, GPUInvalidationType type) = 0;
 
+	// On return, no thread of the GPU emulation reads or writes PSP memory.
+	void FinishBackgroundWork();
+
 	virtual bool PerformMemoryCopy(u32 dest, u32 src, int size, GPUCopyFlag flags = GPUCopyFlag::NONE);
 	virtual bool PerformMemorySet(u32 dest, u8 v, int size);
 	virtual bool PerformReadbackToMemory(u32 dest, int size);

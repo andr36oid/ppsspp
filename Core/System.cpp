@@ -765,6 +765,8 @@ void PSP_RunLoopFor(int cycles) {
 	Core_RunLoopUntil(CoreTiming::GetTicks() + cycles);
 	// DavPSP GE thread: the host frame (presentation, UI, save states) runs with the GE thread idle.
 	GeWorker::Barrier("RunLoopEnd");
+	if (gpu)
+		gpu->FinishBackgroundWork();
 }
 
 Path GetSysDirectory(PSPDirectories directoryType) {
