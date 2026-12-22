@@ -471,7 +471,7 @@ void GameSettingsScreen::CreateGraphicsSettings(UI::ViewGroup *graphicsSettings)
 	graphicsSettings->Add(new CheckBox(&g_Config.bGeThread, gr->T("GPU thread"),
 		gr->T("Vulkan only. May glitch or slow down. Restart game.")));
 	graphicsSettings->Add(new CheckBox(&g_Config.bAudioStretch, gr->T("Stretch audio"),
-		gr->T("Smooths slow audio. Adds latency. Global.")));
+		gr->T("No gaps in the sound when a game runs slow. Global.")));
 	graphicsSettings->Add(new CheckBox(&g_Config.bForce30FPS, gr->T("Force 30 FPS"),
 		gr->T("May slow game logic. Restart game.")))->OnClick.Add([](EventParams &) {
 		g_Config.force30Preset = false;

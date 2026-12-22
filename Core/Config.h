@@ -295,7 +295,7 @@ public:
 
 	// Sound
 	bool bEnableSound;
-	bool bAudioStretch;  // andr36oid option from DavPSP f78c27d5f, off by default: time-stretch audio (SoundTouch) when emulation is slow
+	bool bAudioStretch;  // andr36oid: fill in for a slow game instead of leaving gaps in the sound, see StereoResampler.cpp
 	int iAudioBackend;
 	int iSDLAudioBufferSize;
 

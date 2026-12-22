@@ -782,7 +782,8 @@ static int DefaultAchievementVolume() {
 
 static const ConfigSetting soundSettings[] = {
 	ConfigSetting("Enable", &g_Config.bEnableSound, true, CfgFlag::PER_GAME),
-	ConfigSetting("AudioStretch", &g_Config.bAudioStretch, false, CfgFlag::DEFAULT),
+	// andr36oid: was "AudioStretch" (off). A new name, so that it is on for everybody whose file already says False.
+	ConfigSetting("StretchSlowAudio", &g_Config.bAudioStretch, true, CfgFlag::DEFAULT),
 	ConfigSetting("AudioBackend", &g_Config.iAudioBackend, 0, CfgFlag::PER_GAME),
 	ConfigSetting("ExtraAudioBuffering", &g_Config.bExtraAudioBuffering, false, CfgFlag::DEFAULT),
 	ConfigSetting("AudioBufferSize", &g_Config.iSDLAudioBufferSize, 256, CfgFlag::DEFAULT),

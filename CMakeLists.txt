@@ -1702,7 +1702,6 @@ target_include_directories(xxhash PRIVATE ext/xxhash)
 
 set(CoreExtra)
 set(CoreExtraLibs)
-set(CoreExtraLibs ${CoreExtraLibs} soundtouch)  # andr36oid: AudioStretch option (DavPSP)
 
 set(CoreExtra ${CoreExtra}
 	Core/MIPS/IR/IRAnalysis.cpp

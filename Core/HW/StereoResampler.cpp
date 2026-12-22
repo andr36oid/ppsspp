@@ -34,6 +34,8 @@
 
 #include "ppsspp_config.h"
 #include <algorithm>
+#include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <atomic>
 
@@ -48,7 +50,6 @@
 #include "Core/HW/StereoResampler.h"
 #include "Core/Util/AudioFormat.h"  // for clamp_u8
 #include "Core/System.h"
-#include "SoundTouch.h"
 
 StereoResampler::StereoResampler() noexcept
 		: m_maxBufsize(MAX_BUFSIZE_DEFAULT)
@@ -68,11 +69,10 @@ StereoResampler::StereoResampler() noexcept
 	}
 
 	UpdateBufferSize();
+	InitFilter();
 }
 
 StereoResampler::~StereoResampler() {
-	delete stretch_;
-	stretch_ = nullptr;
 	delete[] m_buffer;
 	m_buffer = nullptr;
 }
@@ -150,194 +150,313 @@ inline void ClampBufferToS16WithVolume(s16 *out, const s32 *in, size_t size, int
 
 void StereoResampler::Clear() {
 	memset(m_buffer, 0, m_maxBufsize * 2 * sizeof(int16_t));
-	// SoundTouch is only touched on the audio thread: ask it to clear on its next mix.
-	stretchClearPending_.store(true);
 }
 
-// Time-stretch tuning. Tempo = ring buffer fill / stretch target, clamped and smoothed per mix call: emulation below
-// full speed drains the buffer and the tempo settles at the emulation speed.
-#define STRETCH_MIN_TEMPO   0.25f
-#define STRETCH_MAX_TEMPO   1.10f
-#define STRETCH_SMOOTH      0.10f
-#define STRETCH_TARGET_MULT 1.5f    // stretch target = TARGET_BUFSIZE * this (SoundTouch works in whole sequences)
-#define STRETCH_SEQUENCE_MS 30
-#define STRETCH_CHUNK       256    // frames moved from the ring buffer into SoundTouch at a time
+// The PSP rate is converted with an 8-tap low-pass filter, at one of FILTER_PHASES positions between two frames. (Two-point
+// interpolation dulls treble and, because the position drifts all the time, makes it flutter: side tones only 20 dB below a
+// 10 kHz tone.) At position 0 a frame passes unchanged.
+#define FILTER_TAPS   8
+#define FILTER_BEFORE 3     // frames used before the read position
+#define FILTER_AHEAD  4     // and after it
+#define FILTER_PHASES 256
+#define FILTER_ONE    16384
 
-void StereoResampler::MixStretched(s16 *samples, unsigned int numSamples, int sampleRate) {
-	if (!stretch_) {
-		stretch_ = new soundtouch::SoundTouch();
-		stretch_->setChannels(2);
-		stretch_->setSampleRate(m_input_sample_rate);
-		stretch_->setSetting(SETTING_USE_QUICKSEEK, 1);
-		stretch_->setSetting(SETTING_USE_AA_FILTER, 0);
-		stretch_->setSetting(SETTING_SEQUENCE_MS, STRETCH_SEQUENCE_MS);
-		stretch_->setSetting(SETTING_SEEKWINDOW_MS, 15);
-		stretch_->setSetting(SETTING_OVERLAP_MS, 8);
-		stretchOutRate_ = 0;
-	}
-	if (stretchClearPending_.exchange(false)) {
-		stretch_->clear();
-		stretchTempo_ = 1.0f;
-	}
-	if (sampleRate != stretchOutRate_) {
-		// Converts the PSP rate to the device rate (pitch kept: content rate / device rate).
-		stretch_->setRate((double)m_input_sample_rate / (double)sampleRate);
-		stretchOutRate_ = sampleRate;
-	}
+alignas(16) static s16 g_filter[FILTER_PHASES][FILTER_TAPS];
 
-	const int INDEX_MASK = (m_maxBufsize * 2 - 1);
-	u32 indexR = m_indexR.load();
-	const u32 indexW = m_indexW.load();
-	int avail = (int)(((indexW - indexR) & INDEX_MASK) / 2);
-	lastBufSize_ = avail;
-
-	// Buffer above its target -> faster, below -> slower (stretched).
-	float wanted = (float)avail / ((float)m_targetBufsize * STRETCH_TARGET_MULT);
-	if (wanted < STRETCH_MIN_TEMPO) wanted = STRETCH_MIN_TEMPO;
-	if (wanted > STRETCH_MAX_TEMPO) wanted = STRETCH_MAX_TEMPO;
-	stretchTempo_ += (wanted - stretchTempo_) * STRETCH_SMOOTH;
-	stretch_->setTempo(stretchTempo_);
-
-	// Feed only as much input as this call needs, so the ring buffer level keeps measuring the speed difference.
-	while (stretch_->numSamples() < numSamples && avail > 0) {
-		const int n = std::min(avail, STRETCH_CHUNK);
-		for (int i = 0; i < n * 2; i++)
-			stretchIn_[i] = (float)m_buffer[(indexR + i) & INDEX_MASK] * (1.0f / 32768.0f);
-		indexR += n * 2;
-		avail -= n;
-		stretch_->putSamples(stretchIn_, n);
-	}
-	m_indexR.store(indexR);
-
-	unsigned int done = 0;
-	while (done < numSamples) {
-		const unsigned int want = std::min(numSamples - done, 1024U);
-		const unsigned int got = stretch_->receiveSamples(stretchOut_, want);
-		if (got == 0)
-			break;
-		for (unsigned int i = 0; i < got * 2; i++) {
-			float v = stretchOut_[i] * 32768.0f;
-			if (v > 32767.0f) v = 32767.0f;
-			if (v < -32767.0f) v = -32767.0f;
-			samples[done * 2 + i] = (s16)v;
+void StereoResampler::InitFilter() {
+	auto bessel = [](double x) {
+		double sum = 1.0, term = 1.0;
+		for (int k = 1; k < 20; k++) {
+			term *= (x / (2.0 * k)) * (x / (2.0 * k));
+			sum += term;
 		}
-		done += got;
-	}
-	outputSampleCount_ += done;
-
-	const uint32_t padded = numSamples - done;
-	if (padded > 0) {
-		underrunCount_++;
-		const s16 l = done > 0 ? samples[done * 2 - 2] : 0;
-		const s16 r = done > 0 ? samples[done * 2 - 1] : 0;
-		for (unsigned int i = done; i < numSamples; i++) {
-			samples[i * 2] = l;
-			samples[i * 2 + 1] = r;
+		return sum;
+	};
+	const double pi = 3.14159265358979323846;
+	const double beta = 5.0;
+	for (int p = 0; p < FILTER_PHASES; p++) {
+		double c[FILTER_TAPS], total = 0.0;
+		for (int i = 0; i < FILTER_TAPS; i++) {
+			const double x = (double)(i - FILTER_BEFORE) - (double)p / FILTER_PHASES;
+			const double w = x / (FILTER_TAPS / 2);
+			const double sinc = fabs(x) < 1e-9 ? 1.0 : sin(pi * x) / (pi * x);
+			c[i] = fabs(w) >= 1.0 ? 0.0 : sinc * bessel(beta * sqrt(1.0 - w * w));
+			total += c[i];
 		}
+		int left = FILTER_ONE;
+		for (int i = 0; i < FILTER_TAPS; i++) {
+			g_filter[p][i] = (s16)lrint(c[i] / total * FILTER_ONE);
+			left -= g_filter[p][i];
+		}
+		g_filter[p][p < FILTER_PHASES / 2 ? FILTER_BEFORE : FILTER_BEFORE + 1] += left;
 	}
 }
 
-inline int16_t MixSingleSample(int16_t s1, int16_t s2, uint16_t frac) {
-	int32_t value = s1 + (((s2 - s1) * frac) >> 16);
-	if (value < -32767)
-		return -32767;
-	else if (value > 32767)
-		return 32767;
-	else
-		return (int16_t)value;
-}
-
-// Executed from sound stream thread, pulling sound out of the buffer.
-unsigned int StereoResampler::Mix(short* samples, unsigned int numSamples, bool consider_framelimit, int sample_rate) {
-	if (!samples)
-		return 0;
-
-	if (g_Config.bAudioStretch) {
-		MixStretched(samples, numSamples, sample_rate);
-		return numSamples;
-	}
-
-	unsigned int currentSample;
-
-	// Cache access in non-volatile variable
-	// This is the only function changing the read value, so it's safe to
-	// cache it locally although it's written here.
-	// The writing pointer will be modified outside, but it will only increase,
-	// so we will just ignore new written data while interpolating (until it wraps...).
-	// Without this cache, the compiler wouldn't be allowed to optimize the
-	// interpolation loop.
-	u32 indexR = m_indexR.load();
-	u32 indexW = m_indexW.load();
-
-	const int INDEX_MASK = (m_maxBufsize * 2 - 1);
-
-	// This is only for debug visualization, not used for anything.
-	lastBufSize_ = ((indexW - indexR) & INDEX_MASK) / 2;
-
-	// Drift prevention mechanism.
-	float numLeft = (float)(((indexW - indexR) & INDEX_MASK) / 2);
-	// If we had to discard samples the last frame due to underrun,
-	// apply an adjustment here. Otherwise we'll overestimate how many
-	// samples we need.
-	numLeft -= droppedSamples_;
-	droppedSamples_ = 0;
-
-	// m_numLeftI here becomes a lowpass filtered version of numLeft.
-	m_numLeftI = (numLeft + m_numLeftI * (CONTROL_AVG - 1.0f)) / CONTROL_AVG;
-
-	// Here we try to keep the buffer size around m_lowwatermark (which is
-	// really now more like desired_buffer_size) by adjusting the speed.
-	// Note that the speed of adjustment here does not take the buffer size into
-	// account. Since this is called once per "output frame", the frame size
-	// will affect how fast this algorithm reacts, which can't be a good thing.
-	float offset = (m_numLeftI - (float)m_targetBufsize) * CONTROL_FACTOR;
-	if (offset > MAX_FREQ_SHIFT) offset = MAX_FREQ_SHIFT;
-	if (offset < -MAX_FREQ_SHIFT) offset = -MAX_FREQ_SHIFT;
-
-	output_sample_rate_ = (float)(m_input_sample_rate + offset);
-	const u32 ratio = (u32)(65536.0 * output_sample_rate_ / (double)sample_rate);
-	ratio_ = ratio;
-	// TODO: consider a higher-quality resampling algorithm.
-	// TODO: Add a fast path for 1:1.
-	u32 frac = m_frac;
-	for (currentSample = 0; currentSample < numSamples * 2; currentSample += 2) {
-		if (((indexW - indexR) & INDEX_MASK) <= 2) {
-			// Ran out!
-			// int missing = numSamples * 2 - currentSample;
-			// ILOG("Resampler underrun: %d (numSamples: %d, currentSample: %d)", missing, numSamples, currentSample / 2);
-			underrunCount_++;
-			break;
+// Writes count output frames, starting at indexR (in samples, as m_indexR) plus frac / 65536 frames. Moves both along.
+// Needs FILTER_AHEAD frames in the buffer after the last position read.
+void StereoResampler::Render(s16 *out, int count, u32 &indexR, u32 &frac, u32 ratio) const {
+	const u32 mask = m_maxBufsize * 2 - 1;
+	s16 wrapped[FILTER_TAPS * 2];
+	for (int n = 0; n < count; n++) {
+		const u32 first = (indexR - FILTER_BEFORE * 2) & mask;
+		const s16 *in = m_buffer + first;
+		if (first + FILTER_TAPS * 2 > mask + 1) {
+			for (u32 i = 0; i < FILTER_TAPS * 2; i++)
+				wrapped[i] = m_buffer[(first + i) & mask];
+			in = wrapped;
 		}
-		u32 indexR2 = indexR + 2; //next sample
-		s16 l1 = m_buffer[indexR & INDEX_MASK]; //current
-		s16 r1 = m_buffer[(indexR + 1) & INDEX_MASK]; //current
-		s16 l2 = m_buffer[indexR2 & INDEX_MASK]; //next
-		s16 r2 = m_buffer[(indexR2 + 1) & INDEX_MASK]; //next
-		samples[currentSample] = MixSingleSample(l1, l2, (u16)frac);
-		samples[currentSample + 1] = MixSingleSample(r1, r2, (u16)frac);
+		const s16 *f = g_filter[frac >> 8];
+#if PPSSPP_ARCH(ARM64_NEON)
+		const int16x8x2_t x = vld2q_s16(in);
+		const int16x8_t c = vld1q_s16(f);
+		const int32x4_t l = vmlal_high_s16(vmull_s16(vget_low_s16(x.val[0]), vget_low_s16(c)), x.val[0], c);
+		const int32x4_t r = vmlal_high_s16(vmull_s16(vget_low_s16(x.val[1]), vget_low_s16(c)), x.val[1], c);
+		const int32x4_t lr = vpaddq_s32(l, r);
+		vst1_lane_s32((int32_t *)(out + n * 2), vreinterpret_s32_s16(vqrshrn_n_s32(vpaddq_s32(lr, lr), 14)), 0);
+#else
+		int l = FILTER_ONE / 2, r = FILTER_ONE / 2;
+		for (int i = 0; i < FILTER_TAPS; i++) {
+			l += in[i * 2] * f[i];
+			r += in[i * 2 + 1] * f[i];
+		}
+		out[n * 2] = clamp_s16(l >> 14);
+		out[n * 2 + 1] = clamp_s16(r >> 14);
+#endif
 		frac += ratio;
 		indexR += 2 * (frac >> 16);
 		frac &= 0xffff;
 	}
-	m_frac = frac;
+}
 
-	// Let's not count the underrun padding here.
-	outputSampleCount_ += currentSample / 2;
+// Filling in for a slow game (AudioStretch). At full speed nothing here touches the sound. When the ring buffer runs low,
+// the read position jumps back by one "lag" (15 to 30 ms, where the sound just played looks most like the sound about to be
+// played) under a short cross-fade, so that much sound is heard twice instead of a gap. The pitch stays.
+// If the emulator delivers nothing at all, the sound fades out, waits for a refill, and fades back in.
+#define STRETCH_LAG_MIN    660     // frames, 15 ms
+#define STRETCH_LAG_MAX    1320    // 30 ms
+#define STRETCH_FADE       256     // cross-fade, 5.8 ms
+#define STRETCH_FADE_MIN   32
+#define STRETCH_SPARE      (FILTER_AHEAD + 8)   // frames in the buffer the cross-fade does not use
+#define STRETCH_CMP        512     // frames compared: those up to the end of the cross-fade
+#define STRETCH_DECIMATE   4
+#define STRETCH_MARGIN     1024    // room the emulator thread may fill while we look
+#define STRETCH_LOW        300     // jump back when a request would leave less than this
+#define STRETCH_STARVED    0.060   // seconds without a new frame: fade out
+#define STRETCH_STOPPED    0.250   // seconds without a request: the output was off, start afresh
+#define STRETCH_RAMP       441.0f  // in 10 ms
 
-	// Padding with the last value to reduce clicking
-	short s[2];
-	s[0] = clamp_s16(m_buffer[(indexR - 1) & INDEX_MASK]);
-	s[1] = clamp_s16(m_buffer[(indexR - 2) & INDEX_MASK]);
-	for (; currentSample < numSamples * 2; currentSample += 2) {
-		samples[currentSample] = s[0];
-		samples[currentSample + 1] = s[1];
+// Returns the lag to jump back by, and how alike both places are (0 to 1). All positions are in frames.
+int StereoResampler::FindStretchLag(u32 readFrame, int fade, float *likeness) const {
+	const int D = STRETCH_DECIMATE;
+	const int cmpLen = STRETCH_CMP / D;
+	const int lagMin = STRETCH_LAG_MIN / D;
+	const int lagMax = STRETCH_LAG_MAX / D;
+	const u32 frameMask = m_maxBufsize - 1;
+	// Mono, decimated: the STRETCH_CMP frames up to the end of the cross-fade, and the longest lag before them.
+	// Scaled to 11 bits, so that sums of products fit in 32 bits (and the compiler can use NEON for them).
+	int wide[(STRETCH_LAG_MAX + STRETCH_CMP) / STRETCH_DECIMATE];
+	s16 x[(STRETCH_LAG_MAX + STRETCH_CMP) / STRETCH_DECIMATE];
+	const int total = lagMax + cmpLen;
+	const u32 start = readFrame + fade - total * D;
+	int peak = 1;
+	for (int i = 0; i < total; i++) {
+		int sum = 0;
+		for (int j = 0; j < D; j++) {
+			const u32 f = (start + i * D + j) & frameMask;
+			sum += m_buffer[f * 2] + m_buffer[f * 2 + 1];
+		}
+		wide[i] = sum;
+		peak = std::max(peak, abs(sum));
+	}
+	const int scale = (2047 << 12) / peak;   // peak is at most 2^18
+	for (int i = 0; i < total; i++)
+		x[i] = (s16)(((s64)wide[i] * scale) >> 12);
+
+	auto product = [](const s16 *p, const s16 *q, int n) {
+		int sum = 0;
+		for (int i = 0; i < n; i++)
+			sum += p[i] * q[i];
+		return sum;
+	};
+	const s16 *ref = x + lagMax;
+	const float refEnergy = (float)product(ref, ref, cmpLen) + 1.0f;
+	int energy = product(ref - lagMin, ref - lagMin, cmpLen);
+	float best = -2.0f;
+	int bestLag = lagMin;
+	for (int lag = lagMin; lag <= lagMax; lag++) {
+		const s16 *cand = ref - lag;
+		const float score = (float)product(ref, cand, cmpLen) / sqrtf(refEnergy * ((float)energy + 1.0f));
+		if (score > best) {
+			best = score;
+			bestLag = lag;
+		}
+		// Slide the energy window one step back in time.
+		if (lag < lagMax)
+			energy += cand[-1] * cand[-1] - cand[cmpLen - 1] * cand[cmpLen - 1];
+	}
+	*likeness = std::max(best, 0.0f);
+	// Refine to one frame at the full rate, on the part that is cross-faded.
+	s64 bestDot = INT64_MIN;
+	int fine = bestLag * D;
+	for (int lag = bestLag * D - (D - 1); lag <= bestLag * D + (D - 1); lag++) {
+		s64 dot = 0;
+		for (int i = 0; i < fade; i++) {
+			const u32 a = ((readFrame + i) & frameMask) * 2;
+			const u32 b = ((readFrame + i - lag) & frameMask) * 2;
+			dot += (s64)(m_buffer[a] + m_buffer[a + 1]) * (m_buffer[b] + m_buffer[b + 1]);
+		}
+		if (dot > bestDot) {
+			bestDot = dot;
+			fine = lag;
+		}
+	}
+	return fine;
+}
+
+// Executed from sound stream thread, pulling sound out of the buffer.
+unsigned int StereoResampler::Mix(short *samples, unsigned int numSamples, bool consider_framelimit, int sample_rate) {
+	if (!samples)
+		return 0;
+
+	// The emulator thread only ever adds, so it's fine to work with the state from here on.
+	const u32 INDEX_MASK = (m_maxBufsize * 2 - 1);
+	u32 indexR = m_indexR.load();
+	const u32 indexW = m_indexW.load();
+	auto framesLeft = [&]() { return (int)(((indexW - indexR) & INDEX_MASK) / 2); };
+	lastBufSize_ = framesLeft();
+
+	// Drift prevention mechanism: keep the (lowpass filtered) buffer level around the target by adjusting the speed.
+	// Note that the speed of adjustment here does not take the buffer size into
+	// account. Since this is called once per "output frame", the frame size
+	// will affect how fast this algorithm reacts, which can't be a good thing.
+	m_numLeftI = ((float)lastBufSize_ + m_numLeftI * (CONTROL_AVG - 1.0f)) / CONTROL_AVG;
+	float offset = (m_numLeftI - (float)m_targetBufsize) * CONTROL_FACTOR;
+	if (offset > MAX_FREQ_SHIFT) offset = MAX_FREQ_SHIFT;
+	if (offset < -MAX_FREQ_SHIFT) offset = -MAX_FREQ_SHIFT;
+	output_sample_rate_ = (float)(m_input_sample_rate + offset);
+	const u32 ratio = (u32)(65536.0 * output_sample_rate_ / (double)sample_rate);
+	ratio_ = ratio;
+
+	const bool stretch = g_Config.bAudioStretch && !PSP_CoreParameter().fastForward;
+	if (!stretch) {
+		fadeLeft_ = 0;
+		muted_ = false;
+		gain_ = 1.0f;
+	}
+	// By the clock, not by frames played: some outputs (Bluetooth) ask for 80 ms at once.
+	const double now = time_now_d();
+	if (indexW != lastIndexW_) {
+		lastIndexW_ = indexW;
+		lastNewTime_ = now;
+	}
+	if (stretch && now - lastMixTime_ > STRETCH_STOPPED) {
+		// The screen was off, or the app in the background. What is left from before must not be heard: skip it, and wait for
+		// a full target of new sound, so that the first jump back stays within that.
+		indexR = indexW;
+		muted_ = true;
+		gain_ = 0.0f;
+		fadeLeft_ = 0;
+		restart_ = true;
+	} else if (stretch && now - lastNewTime_ > STRETCH_STARVED) {
+		muted_ = true;
+	} else if (muted_ && framesLeft() >= (restart_ ? m_targetBufsize : m_targetBufsize / 2)) {
+		muted_ = false;
+		restart_ = false;
+	}
+	lastMixTime_ = now;
+
+	int done = 0;
+	while (done < (int)numSamples) {
+		s16 *out = samples + done * 2;
+		int run = (int)numSamples - done;
+		if (muted_ && gain_ <= 0.0f) {
+			memset(out, 0, run * 2 * sizeof(s16));
+			break;
+		}
+		const int left = framesLeft();
+		const int need = (int)(((u64)run * ratio + m_frac) >> 16) + FILTER_AHEAD + 1;
+		const bool low = stretch && fadeLeft_ == 0 && left - need < STRETCH_LOW && left >= STRETCH_FADE_MIN + STRETCH_SPARE;
+		const bool room = left + STRETCH_LAG_MAX + STRETCH_MARGIN < m_maxBufsize;
+		if (low && room) {
+			fadeLen_ = std::min(STRETCH_FADE, left - STRETCH_SPARE);
+			fadeLeft_ = fadeLen_;
+			fadeLag_ = FindStretchLag(indexR / 2, fadeLen_, &fadeLikeness_);
+			indexR -= fadeLag_ * 2;
+			stretchCount_++;
+			continue;
+		}
+
+		// Up to where the buffer is empty, the cross-fade ends or the request is filled.
+		if (low)
+			run = std::min(run, (int)(((u64)(left - STRETCH_LOW) << 16) / ratio));   // a big request: play some first, to make room
+		else if (left < need)
+			run = left <= FILTER_AHEAD ? 0 : std::min(run, (int)((((u64)(left - FILTER_AHEAD) << 16) - m_frac + ratio - 1) / ratio));
+		if (run <= 0) {
+			// Ran out!
+			if (!muted_)
+				underrunCount_++;
+			fadeLeft_ = 0;
+			if (stretch) {
+				// Let the last value die away.
+				muted_ = true;
+				const float gain = gain_;
+				run = (int)numSamples - done;
+				for (int i = 0; i < run; i++) {
+					gain_ = std::max(gain_ - 1.0f / STRETCH_RAMP, 0.0f);
+					const float g = gain > 0.0f ? gain_ / gain : 0.0f;
+					out[i * 2] = (s16)((float)lastOut_[0] * g);
+					out[i * 2 + 1] = (s16)((float)lastOut_[1] * g);
+				}
+				done += run;
+				lastOut_[0] = samples[done * 2 - 2];
+				lastOut_[1] = samples[done * 2 - 1];
+				continue;
+			}
+			// Padding with the last value to reduce clicking
+			for (int i = done; i < (int)numSamples; i++) {
+				samples[i * 2] = lastOut_[0];
+				samples[i * 2 + 1] = lastOut_[1];
+			}
+			break;
+		}
+		if (fadeLeft_ > 0) {
+			// The place we jumped back to fades in, the one we left fades out.
+			run = std::min(run, fadeLeft_);
+			s16 old[STRETCH_FADE * 2];
+			u32 oldIndex = indexR + fadeLag_ * 2;
+			u32 oldFrac = m_frac;
+			Render(old, run, oldIndex, oldFrac, ratio);
+			Render(out, run, indexR, m_frac, ratio);
+			for (int i = 0; i < run; i++) {
+				const float t = ((float)(fadeLen_ - fadeLeft_ + i) + 0.5f) / (float)fadeLen_;
+				// Keeps the loudness, whether the two are alike or not.
+				const float g = 1.0f / sqrtf(1.0f - 2.0f * t * (1.0f - t) * (1.0f - fadeLikeness_));
+				out[i * 2] = clamp_s16((int)(((1.0f - t) * old[i * 2] + t * out[i * 2]) * g));
+				out[i * 2 + 1] = clamp_s16((int)(((1.0f - t) * old[i * 2 + 1] + t * out[i * 2 + 1]) * g));
+			}
+			fadeLeft_ -= run;
+		} else {
+			Render(out, run, indexR, m_frac, ratio);
+		}
+		if (muted_ || gain_ < 1.0f) {
+			const float step = muted_ ? -1.0f / STRETCH_RAMP : 1.0f / STRETCH_RAMP;
+			for (int i = 0; i < run; i++) {
+				gain_ = std::min(std::max(gain_ + step, 0.0f), 1.0f);
+				out[i * 2] = (s16)((float)out[i * 2] * gain_);
+				out[i * 2 + 1] = (s16)((float)out[i * 2 + 1] * gain_);
+			}
+		}
+		done += run;
+		lastOut_[0] = samples[done * 2 - 2];
+		lastOut_[1] = samples[done * 2 - 1];
+		// Let's not count the underrun padding here.
+		outputSampleCount_ += run;
 	}
 
 	// Flush cached variable
 	m_indexR.store(indexR);
 
-	// TODO: What should we actually return here?
-	return currentSample / 2;
+	return numSamples;
 }
 
 // Executes on the emulator thread, pushing sound into the buffer.
@@ -393,6 +512,7 @@ void StereoResampler::GetAudioDebugStats(char *buf, size_t bufSize) {
 		"Filtered: %0.2f\n"
 		"Underruns: %d\n"
 		"Overruns: %d\n"
+		"Stretched: %d\n"
 		"Sample rate: %d (input: %d)\n"
 		"Effective input sample rate: %0.2f\n"
 		"Effective output sample rate: %0.2f\n"
@@ -404,6 +524,7 @@ void StereoResampler::GetAudioDebugStats(char *buf, size_t bufSize) {
 		m_numLeftI,
 		underrunCountTotal_,
 		overrunCountTotal_,
+		stretchCount_,
 		(int)output_sample_rate_,
 		m_input_sample_rate,
 		effective_input_sample_rate,
