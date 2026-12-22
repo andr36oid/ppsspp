@@ -36,6 +36,10 @@
 #include "Core/System.h"
 #include "Core/HW/Display.h"
 #include "GPU/Common/FramebufferManagerCommon.h"
+#if defined(__ARM_FEATURE_CRC32)
+#include <arm_acle.h>
+#endif
+#include "ext/xxhash.h"
 #include "GPU/Common/TextureCacheCommon.h"
 #include "GPU/Common/TextureDecoder.h"
 #include "GPU/Common/GPUStateUtils.h"
@@ -461,8 +465,17 @@ TexCacheEntry *TextureCacheCommon::SetTexture() {
 	int bufw = GetTextureBufw(0, texaddr, texFormat);
 	u8 maxLevel = gstate.getTextureMaxLevel();
 
-	TexCache::iterator entryIter = cache_.find(cachekey);
 	TexCacheEntry *entry = nullptr;
+	QuickTexEntry &quick = quickTex_[QuickTexSlot(cachekey)];
+	if (quick.entry && quick.key == cachekey) {
+		entry = quick.entry;
+	} else {
+		TexCache::iterator iter = cache_.find(cachekey);
+		if (iter != cache_.end()) {
+			entry = iter->second.get();
+			quick = { cachekey, entry };
+		}
+	}
 
 	// Only read memory once we know that the texture comes from there and not from a framebuffer. The depth raster may
 	// still be drawing there. If it is, this waits, also for the hashing and decoding later on.
@@ -470,7 +483,7 @@ TexCacheEntry *TextureCacheCommon::SetTexture() {
 		framebufferManager_->WaitForDepthRaster(texaddr, (textureBitsPerPixel[texFormat] * bufw * ((gstate.getTextureHeight(0) + 7) & ~7)) / 8);
 		return MiniHash((const u32 *)Memory::GetPointerUnchecked(texaddr));
 	};
-	const bool inCache = entryIter != cache_.end();
+	const bool inCache = entry != nullptr;
 	u32 minihash = inCache ? readMinihash() : 0;
 
 	// Note: It's necessary to reset needshadertexclamp, for otherwise DIRTY_TEXCLAMP won't get set later.
@@ -478,8 +491,7 @@ TexCacheEntry *TextureCacheCommon::SetTexture() {
 	gstate_c.SetNeedShaderTexclamp(false);
 	gstate_c.skipDrawReason &= ~SKIPDRAW_BAD_FB_TEXTURE;
 
-	if (entryIter != cache_.end()) {
-		entry = entryIter->second.get();
+	if (entry) {
 		SyncInvalidateAll(entry);
 
 		// Validate the texture still matches the cache entry.
@@ -616,7 +628,10 @@ TexCacheEntry *TextureCacheCommon::SetTexture() {
 
 			if (rehash) {
 				// Update in case any of these changed.
-				entry->bufw = bufw;
+				if (entry->bufw != bufw) {
+					entry->bufw = bufw;
+					MarkTextureMemory(entry);
+				}
 				entry->cluthash = cluthash;
 			}
 
@@ -648,8 +663,8 @@ TexCacheEntry *TextureCacheCommon::SetTexture() {
 	AttachCandidate bestCandidate;
 	if (GetBestFramebufferCandidate(def, 0, &bestCandidate)) {
 		// If we had a texture entry here, let's get rid of it.
-		if (entryIter != cache_.end()) {
-			DeleteTexture(entryIter);
+		if (entry) {
+			DeleteTexture(cache_.find(cachekey));
 		}
 
 		nextTexture_ = nullptr;
@@ -669,6 +684,7 @@ TexCacheEntry *TextureCacheCommon::SetTexture() {
 		entry = new TexCacheEntry{};
 		entry->invalidateAllGen = invalidateAllGen_;
 		cache_[cachekey].reset(entry);
+		quick = { cachekey, entry };
 
 		if (PPGeIsFontTextureAddress(texaddr)) {
 			// It's the builtin font texture.
@@ -714,6 +730,7 @@ TexCacheEntry *TextureCacheCommon::SetTexture() {
 	entry->status &= ~TexCacheEntry::STATUS_BGRA;
 
 	entry->bufw = bufw;
+	MarkTextureMemory(entry);
 
 	entry->cluthash = cluthash;
 
@@ -1344,6 +1361,49 @@ void TextureCacheCommon::NotifyWriteFormattedFromMemory(u32 addr, int size, int 
 	videos_.push_back({ addr, (u32)size, gpuStats.numFlips });
 }
 
+#if defined(__ARM_FEATURE_CRC32)
+
+// andr36oid: four independent CRC lanes over 32-byte blocks (CLUTs load in multiples of 32 bytes), so the hash can be
+// made while copying. Only used as part of the cache key, like the XXH3 hash cut to 32 bits it replaces.
+template <bool copy>
+static inline u32 HashClutBlocks(u64 *dest, const u64 *src, u32 bytes) {
+	u32 h0 = bytes, h1 = 0x9E3779B1, h2 = 0x85EBCA77, h3 = 0xC2B2AE3D;
+	for (const u64 *end = src + bytes / 8; src != end; src += 4) {
+		if (copy)
+			__builtin_prefetch(src + 24);
+		const u64 a = src[0], b = src[1], c = src[2], d = src[3];
+		h0 = __crc32cd(h0, a);
+		h1 = __crc32cd(h1, b);
+		h2 = __crc32cd(h2, c);
+		h3 = __crc32cd(h3, d);
+		if (copy) {
+			dest[0] = a;
+			dest[1] = b;
+			dest[2] = c;
+			dest[3] = d;
+			dest += 4;
+		}
+	}
+	const u32 h = __crc32cd(__crc32cd(0, h0 | ((u64)h1 << 32)), h2 | ((u64)h3 << 32));
+	return h != 0 ? h : 1;
+}
+
+static u32 CopyAndHashClut(u64 *dest, const u64 *src, u32 bytes) {
+	return HashClutBlocks<true>(dest, src, bytes);
+}
+
+#endif
+
+u32 TextureCacheCommon::HashCurrentClut(u32 bytes) const {
+#if defined(__ARM_FEATURE_CRC32)
+	if (clutLoadHash_ != 0 && bytes == clutTotalBytes_)
+		return clutLoadHash_;
+	if ((bytes & 31) == 0)
+		return HashClutBlocks<false>(nullptr, (const u64 *)clutBufRaw_, bytes);
+#endif
+	return XXH3_64bits((const char *)clutBufRaw_, bytes) & 0xFFFFFFFF;
+}
+
 void TextureCacheCommon::LoadClut(u32 clutAddr, u32 loadBytes, GPURecord::Recorder *recorder) {
 	if (loadBytes == 0) {
 		// Don't accidentally overwrite clutTotalBytes_ with a zero.
@@ -1352,6 +1412,7 @@ void TextureCacheCommon::LoadClut(u32 clutAddr, u32 loadBytes, GPURecord::Record
 
 	_assert_(loadBytes <= 2048);
 	clutTotalBytes_ = loadBytes;
+	clutLoadHash_ = 0;
 	clutRenderAddress_ = 0xFFFFFFFF;
 
 	if (!Memory::IsValidAddress(clutAddr)) {
@@ -1457,7 +1518,9 @@ void TextureCacheCommon::LoadClut(u32 clutAddr, u32 loadBytes, GPURecord::Record
 			framebufferManager_->RebindFramebuffer("after_copy_clut_to_temp");
 			clutRenderFormat_ = chosenFramebuffer->fb_format;
 		}
-		NotifyMemInfo(MemBlockFlags::ALLOC, clutAddr, loadBytes, "CLUT");
+		// Only names the memory for the debugger, and some games load hundreds of CLUTs per frame.
+		if (MemBlockInfoDetailed())
+			NotifyMemInfo(MemBlockFlags::ALLOC, clutAddr, loadBytes, "CLUT");
 	}
 
 	// It's possible for a game to load CLUT outside valid memory without crashing, should result in zeroes.
@@ -1495,6 +1558,11 @@ void TextureCacheCommon::LoadClut(u32 clutAddr, u32 loadBytes, GPURecord::Record
 			}
 		}
 #elif PPSSPP_ARCH(ARM_NEON)
+#if defined(__ARM_FEATURE_CRC32)
+		if (bytes == loadBytes) {
+			clutLoadHash_ = CopyAndHashClut((u64 *)clutBufRaw_, (const u64 *)Memory::GetPointerUnchecked(clutAddr), bytes);
+		} else
+#endif
 		if (bytes == loadBytes) {
 			const uint32_t *source = (const uint32_t *)Memory::GetPointerUnchecked(clutAddr);
 			uint32_t *dest = (uint32_t *)clutBufRaw_;
@@ -2577,6 +2645,8 @@ void TextureCacheCommon::Clear(bool delete_them) {
 	if (cache_.size() + secondCache_.size()) {
 		INFO_LOG(Log::G3D, "Texture cached cleared from %i textures", (int)(cache_.size() + secondCache_.size()));
 		cache_.clear();
+		memset(textureMemory_, 0, sizeof(textureMemory_));
+		memset(quickTex_, 0, sizeof(quickTex_));
 		secondCache_.clear();
 		cacheSizeEstimate_ = 0;
 		secondCacheSizeEstimate_ = 0;
@@ -2596,7 +2666,24 @@ void TextureCacheCommon::Clear(bool delete_them) {
 void TextureCacheCommon::DeleteTexture(TexCache::iterator it) {
 	ReleaseTexture(it->second.get(), true);
 	cacheSizeEstimate_ -= EstimateTexMemoryUsage(it->second.get());
+	QuickTexEntry &quick = quickTex_[QuickTexSlot(it->first)];
+	if (quick.key == it->first)
+		quick.entry = nullptr;
 	cache_.erase(it);
+}
+
+void TextureCacheCommon::MarkTextureMemory(const TexCacheEntry *entry) {
+	const u32 start = entry->addr & 0x3FFFFFFF;
+	const u32 bytes = std::max((u32)1, entry->SizeInRAM() / 2);  // Invalidate() only looks at the first half.
+	const u32 first = start >> TEXMEM_SHIFT, last = (start + bytes - 1) >> TEXMEM_SHIFT;
+	for (u32 word = first >> 5; word <= last >> 5; word++) {
+		u32 mask = 0xFFFFFFFF;
+		if (word == first >> 5)
+			mask &= 0xFFFFFFFF << (first & 31);
+		if (word == last >> 5)
+			mask &= 0xFFFFFFFF >> (31 - (last & 31));
+		textureMemory_[word & (TEXMEM_WORDS - 1)] |= mask;
+	}
 }
 
 bool TextureCacheCommon::CheckFullHash(TexCacheEntry *entry, bool &doDelete) {
@@ -2725,6 +2812,11 @@ void TextureCacheCommon::Invalidate(u32 addr, int size, GPUInvalidationType type
 				}
 			}
 		}
+		return;
+	}
+
+	// Games write back many small ranges (vertices, display lists) that no texture has ever been near.
+	if (size > 0 && !MayOverlapTextures(addr, size)) {
 		return;
 	}
 

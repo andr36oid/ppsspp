@@ -363,3 +363,206 @@ void VtxDec_Tu8_C5551_Ps16(const u8 *srcp, u8 *dstp, int count, const UVScale *u
 
 	gstate_c.vertexFullAlpha = (alpha >> 15) & 1;
 }
+
+#if PPSSPP_ARCH(ARM64) && PPSSPP_ARCH(ARM_NEON)
+
+// andr36oid: static-geometry formats of WipEout Pure, four vertices per step. Every output byte, including the four
+// bytes the 16-byte position store writes past the last vertex, and the alpha flag are the same as what the
+// vertex decoder JIT (VertexDecoderArm64.cpp) writes for these formats:
+// - prescaled UV is a fused multiply-add, like the JIT's FMLA
+// - s16 positions and u8/u16 UV are fixed-point converts (exact), like the JIT's SCVTF/UCVTF with fraction bits
+// - vertexFullAlpha is only ever cleared here, never set
+enum class HWTex { FLOAT, U8, U16 };
+
+template <HWTex tex, bool prescale>
+static inline float32x2_t HWDecodeUV(const u8 *src, float32x2_t scale, float32x2_t offset) {
+	float32x2_t uv;
+	if constexpr (tex == HWTex::FLOAT) {
+		uv = vld1_f32((const float *)src);
+	} else if constexpr (tex == HWTex::U8) {
+		uint8x8_t uv8 = vreinterpret_u8_u16(vld1_dup_u16((const uint16_t *)src));
+		uv = vcvt_n_f32_u32(vget_low_u32(vmovl_u16(vget_low_u16(vmovl_u8(uv8)))), 7);
+	} else {
+		uint16x4_t uv16 = vreinterpret_u16_u32(vld1_dup_u32((const uint32_t *)src));
+		uv = vcvt_n_f32_u32(vget_low_u32(vmovl_u16(uv16)), 15);
+	}
+	return prescale ? vfma_f32(offset, uv, scale) : uv;
+}
+
+static inline float32x4_t HWDecodePosS16(const u8 *src) {
+	return vcvtq_n_f32_s32(vmovl_s16(vld1_s16((const int16_t *)src)), 15);
+}
+
+// [uv][8888 color][s8 normal][s16 position] -> [f32 uv][color][normal 0][f32 position], 28 bytes out.
+template <HWTex tex, bool prescale>
+static void VtxDec_T_C8888_Ns8_Ps16(const u8 *src, u8 *dst, int count, const UVScale *uvScaleOffset) {
+	constexpr int colOff = tex == HWTex::FLOAT ? 8 : 4;
+	constexpr int srcStride = colOff + 16;
+	constexpr int dstStride = 28;
+	const float32x2_t scale = vld1_f32(&uvScaleOffset->uScale);
+	const float32x2_t offset = vld1_f32(&uvScaleOffset->uOff);
+	const uint32x2_t normalMask = vcreate_u32(0x00FFFFFFFFFFFFFFULL);  // the normal's fourth byte is written as zero
+	uint32x2_t alpha = vdup_n_u32(0xFFFFFFFF);
+	auto one = [&](const u8 *s, u8 *d) {
+		float32x2_t uv = HWDecodeUV<tex, prescale>(s, scale, offset);
+		uint32x2_t cn = vld1_u32((const uint32_t *)(s + colOff));
+		float32x4_t pos = HWDecodePosS16(s + colOff + 8);
+		alpha = vand_u32(alpha, cn);
+		vst1q_f32((float *)d, vcombine_f32(uv, vreinterpret_f32_u32(vand_u32(cn, normalMask))));
+		vst1q_f32((float *)(d + 16), pos);
+	};
+	for (; count >= 4; count -= 4, src += 4 * srcStride, dst += 4 * dstStride) {
+		__builtin_prefetch(src + 192);
+		__builtin_prefetch(src + 256);
+		float32x2_t uv0 = HWDecodeUV<tex, prescale>(src, scale, offset);
+		float32x2_t uv1 = HWDecodeUV<tex, prescale>(src + srcStride, scale, offset);
+		float32x2_t uv2 = HWDecodeUV<tex, prescale>(src + srcStride * 2, scale, offset);
+		float32x2_t uv3 = HWDecodeUV<tex, prescale>(src + srcStride * 3, scale, offset);
+		float32x4_t pos0 = HWDecodePosS16(src + colOff + 8);
+		float32x4_t pos1 = HWDecodePosS16(src + srcStride + colOff + 8);
+		float32x4_t pos2 = HWDecodePosS16(src + srcStride * 2 + colOff + 8);
+		float32x4_t pos3 = HWDecodePosS16(src + srcStride * 3 + colOff + 8);
+		uint32x2_t cn0 = vld1_u32((const uint32_t *)(src + colOff));
+		uint32x2_t cn1 = vld1_u32((const uint32_t *)(src + srcStride + colOff));
+		uint32x2_t cn2 = vld1_u32((const uint32_t *)(src + srcStride * 2 + colOff));
+		uint32x2_t cn3 = vld1_u32((const uint32_t *)(src + srcStride * 3 + colOff));
+		alpha = vand_u32(vand_u32(alpha, vand_u32(cn0, cn1)), vand_u32(cn2, cn3));
+		vst1_f32((float *)dst, uv0);
+		vst1_u32((uint32_t *)(dst + 8), vand_u32(cn0, normalMask));
+		vst1q_f32((float *)(dst + 16), pos0);
+		vst1_f32((float *)(dst + dstStride), uv1);
+		vst1_u32((uint32_t *)(dst + dstStride + 8), vand_u32(cn1, normalMask));
+		vst1q_f32((float *)(dst + dstStride + 16), pos1);
+		vst1_f32((float *)(dst + dstStride * 2), uv2);
+		vst1_u32((uint32_t *)(dst + dstStride * 2 + 8), vand_u32(cn2, normalMask));
+		vst1q_f32((float *)(dst + dstStride * 2 + 16), pos2);
+		vst1_f32((float *)(dst + dstStride * 3), uv3);
+		vst1_u32((uint32_t *)(dst + dstStride * 3 + 8), vand_u32(cn3, normalMask));
+		vst1q_f32((float *)(dst + dstStride * 3 + 16), pos3);
+	}
+	for (; count > 0; count--, src += srcStride, dst += dstStride)
+		one(src, dst);
+	if ((vget_lane_u32(alpha, 0) >> 24) != 0xFF)
+		gstate_c.vertexFullAlpha = false;
+}
+
+// [uv][s8 normal][s16 position] -> [f32 uv][normal 0][f32 position], 24 bytes out.
+template <HWTex tex, bool prescale>
+static void VtxDec_T_Ns8_Ps16(const u8 *src, u8 *dst, int count, const UVScale *uvScaleOffset) {
+	constexpr int nrmOff = tex == HWTex::FLOAT ? 8 : 2;
+	constexpr int srcStride = nrmOff + 10 + (tex == HWTex::FLOAT ? 2 : 0);
+	constexpr int dstStride = 24;
+	const float32x2_t scale = vld1_f32(&uvScaleOffset->uScale);
+	const float32x2_t offset = vld1_f32(&uvScaleOffset->uOff);
+	for (; count >= 2; count -= 2, src += 2 * srcStride, dst += 2 * dstStride) {
+		__builtin_prefetch(src + 192);
+		float32x2_t uv0 = HWDecodeUV<tex, prescale>(src, scale, offset);
+		float32x2_t uv1 = HWDecodeUV<tex, prescale>(src + srcStride, scale, offset);
+		float32x4_t pos0 = HWDecodePosS16(src + nrmOff + 4);
+		float32x4_t pos1 = HWDecodePosS16(src + srcStride + nrmOff + 4);
+		uint32_t n0, n1;
+		memcpy(&n0, src + nrmOff, 4);
+		memcpy(&n1, src + srcStride + nrmOff, 4);
+		n0 &= 0x00FFFFFF;
+		n1 &= 0x00FFFFFF;
+		vst1_f32((float *)dst, uv0);
+		memcpy(dst + 8, &n0, 4);
+		vst1q_f32((float *)(dst + 12), pos0);
+		vst1_f32((float *)(dst + dstStride), uv1);
+		memcpy(dst + dstStride + 8, &n1, 4);
+		vst1q_f32((float *)(dst + dstStride + 12), pos1);
+	}
+	if (count) {
+		uint32_t n;
+		memcpy(&n, src + nrmOff, 4);
+		n &= 0x00FFFFFF;
+		float32x2_t uv = HWDecodeUV<tex, prescale>(src, scale, offset);
+		float32x4_t pos = HWDecodePosS16(src + nrmOff + 4);
+		vst1_f32((float *)dst, uv);
+		memcpy(dst + 8, &n, 4);
+		vst1q_f32((float *)(dst + 12), pos);
+	}
+}
+
+// [u16 uv][8888 color][f32 normal][f32 position], 32 -> 36 bytes. All but the UV is copied.
+template <bool prescale>
+static void VtxDec_Tu16_C8888_Nfloat_Pfloat(const u8 *src, u8 *dst, int count, const UVScale *uvScaleOffset) {
+	const float32x2_t scale = vld1_f32(&uvScaleOffset->uScale);
+	const float32x2_t offset = vld1_f32(&uvScaleOffset->uOff);
+	uint32x4_t alpha = vdupq_n_u32(0xFFFFFFFF);
+	for (; count > 0; count--, src += 32, dst += 36) {
+		float32x2_t uv = HWDecodeUV<HWTex::U16, prescale>(src, scale, offset);
+		uint32x4_t a = vld1q_u32((const uint32_t *)(src + 4));
+		uint32x4_t b = vld1q_u32((const uint32_t *)(src + 16));
+		alpha = vandq_u32(alpha, a);
+		vst1_f32((float *)dst, uv);
+		vst1q_u32((uint32_t *)(dst + 8), a);
+		vst1q_u32((uint32_t *)(dst + 20), b);
+	}
+	if ((vgetq_lane_u32(alpha, 0) >> 24) != 0xFF)
+		gstate_c.vertexFullAlpha = false;
+}
+
+// Through mode: [u16 uv][8888 color][s16 x, s16 y, u16 z][pad], 16 -> 24 bytes, tracking the UV bounds.
+static void VtxDec_Through_Tu16_C8888_Ps16(const u8 *src, u8 *dst, int count, const UVScale *uvScaleOffset) {
+	uint16x4_t minUV = vreinterpret_u16_u32(vdup_n_u32(gstate_c.vertBounds.minU | (gstate_c.vertBounds.minV << 16)));
+	uint16x4_t maxUV = vreinterpret_u16_u32(vdup_n_u32(gstate_c.vertBounds.maxU | (gstate_c.vertBounds.maxV << 16)));
+	uint32x4_t alpha = vdupq_n_u32(0xFFFFFFFF);
+	const uint32x4_t zLane = { 0, 0, 0xFFFFFFFF, 0 };
+	for (; count > 0; count--, src += 16, dst += 24) {
+		uint32x4_t v = vld1q_u32((const uint32_t *)src);  // [uv][color][x y][z pad]
+		uint16x4_t uv16 = vreinterpret_u16_u32(vdup_laneq_u32(v, 0));
+		uint32x2_t col = vdup_laneq_u32(v, 1);
+		uint16x4_t xyz = vreinterpret_u16_u32(vget_high_u32(v));
+		minUV = vmin_u16(minUV, uv16);
+		maxUV = vmax_u16(maxUV, uv16);
+		alpha = vandq_u32(alpha, v);
+		// x and y are signed, z is unsigned.
+		uint32x4_t pos = vbslq_u32(zLane, vmovl_u16(xyz), vreinterpretq_u32_s32(vmovl_s16(vreinterpret_s16_u16(xyz))));
+		float32x4_t fpos = vcvtq_f32_s32(vreinterpretq_s32_u32(pos));
+		vst1_f32((float *)dst, vcvt_f32_u32(vget_low_u32(vmovl_u16(uv16))));
+		vst1_lane_u32((uint32_t *)(dst + 8), col, 0);
+		vst1_f32((float *)(dst + 12), vget_low_f32(fpos));
+		vst1q_lane_f32((float *)(dst + 20), fpos, 2);
+	}
+	gstate_c.vertBounds.minU = vget_lane_u16(minUV, 0);
+	gstate_c.vertBounds.minV = vget_lane_u16(minUV, 1);
+	gstate_c.vertBounds.maxU = vget_lane_u16(maxUV, 0);
+	gstate_c.vertBounds.maxV = vget_lane_u16(maxUV, 1);
+	if ((vgetq_lane_u32(alpha, 1) >> 24) != 0xFF)
+		gstate_c.vertexFullAlpha = false;
+}
+
+JittedVertexDecoder GetHandwrittenDecoderArm64(u32 fmt, bool normalsS8, bool doubleTexCoords) {
+	const int uvGenMode = (fmt >> 24) & 3;
+	const bool prescale = uvGenMode == GE_TEXMAP_TEXTURE_COORDS || uvGenMode == GE_TEXMAP_UNKNOWN;
+	// Without weights the skinning flag has no effect, and the index format never matters to the decoder.
+	switch (fmt & ~(0x07000000 | GE_VTYPE_IDX_MASK)) {
+	case GE_VTYPE_TC_FLOAT | GE_VTYPE_COL_8888 | GE_VTYPE_NRM_8BIT | GE_VTYPE_POS_16BIT:
+		if (!normalsS8)
+			return nullptr;
+		return prescale ? &VtxDec_T_C8888_Ns8_Ps16<HWTex::FLOAT, true> : &VtxDec_T_C8888_Ns8_Ps16<HWTex::FLOAT, false>;
+	case GE_VTYPE_TC_8BIT | GE_VTYPE_COL_8888 | GE_VTYPE_NRM_8BIT | GE_VTYPE_POS_16BIT:
+		if (!normalsS8)
+			return nullptr;
+		return prescale ? &VtxDec_T_C8888_Ns8_Ps16<HWTex::U8, true> : &VtxDec_T_C8888_Ns8_Ps16<HWTex::U8, false>;
+	case GE_VTYPE_TC_FLOAT | GE_VTYPE_NRM_8BIT | GE_VTYPE_POS_16BIT:
+		if (!normalsS8)
+			return nullptr;
+		return prescale ? &VtxDec_T_Ns8_Ps16<HWTex::FLOAT, true> : &VtxDec_T_Ns8_Ps16<HWTex::FLOAT, false>;
+	case GE_VTYPE_TC_8BIT | GE_VTYPE_NRM_8BIT | GE_VTYPE_POS_16BIT:
+		if (!normalsS8)
+			return nullptr;
+		return prescale ? &VtxDec_T_Ns8_Ps16<HWTex::U8, true> : &VtxDec_T_Ns8_Ps16<HWTex::U8, false>;
+	case GE_VTYPE_TC_16BIT | GE_VTYPE_COL_8888 | GE_VTYPE_NRM_FLOAT | GE_VTYPE_POS_FLOAT:
+		if (doubleTexCoords)
+			return nullptr;
+		return prescale ? &VtxDec_Tu16_C8888_Nfloat_Pfloat<true> : &VtxDec_Tu16_C8888_Nfloat_Pfloat<false>;
+	case GE_VTYPE_THROUGH | GE_VTYPE_TC_16BIT | GE_VTYPE_COL_8888 | GE_VTYPE_POS_16BIT:
+		return doubleTexCoords ? nullptr : &VtxDec_Through_Tu16_C8888_Ps16;
+	default:
+		return nullptr;
+	}
+}
+
+#endif

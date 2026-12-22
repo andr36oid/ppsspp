@@ -462,7 +462,15 @@ void DrawEngineVulkan::Flush() {
 		if (result.action == SW_CLEAR && everUsedEqualDepth_ && gstate.isClearModeDepthMask() && result.depth > 0.0f && result.depth < 1.0f)
 			result.action = SW_NOT_READY;
 
+		const u8 *expandedVerts = nullptr;
+		VkBuffer expandedBuf = VK_NULL_HANDLE;
+		uint32_t expandedOffset = 0;
 		if (result.action == SW_NOT_READY) {
+			// 2D rectangles are only written, in order, when they are expanded, so that can go straight to the push buffer.
+			if (prim == GE_PRIM_RECTANGLES && gstate.isModeThrough() && !g_Config.bSmart2DTexFiltering && (vertexCount / 2) * 4 <= VERTEX_BUFFER_MAX) {
+				expandedVerts = pushVertex_->Allocate((vertexCount / 2) * 4 * sizeof(TransformedVertex), 4, &expandedBuf, &expandedOffset);
+				params.transformedExpanded = (TransformedVertex *)expandedVerts;
+			}
 			// decIndex_ here is always equal to inds currently, but it may not be in the future.
 			swTransform.BuildDrawingParams(prim, vertexCount, swDec->VertexType(), inds, RemainingIndices(inds), numDecodedVerts_, VERTEX_BUFFER_MAX, &result);
 		}
@@ -552,7 +560,13 @@ void DrawEngineVulkan::Flush() {
 			PROFILE_THIS_SCOPE("renderman_q");
 
 			VkBuffer vbuf, ibuf;
-			u32 vbOffset = (uint32_t)pushVertex_->Push(result.drawBuffer, numDecodedVerts_ * sizeof(TransformedVertex), 4, &vbuf);
+			u32 vbOffset;
+			if (expandedVerts && (const u8 *)result.drawBuffer == expandedVerts) {
+				vbuf = expandedBuf;
+				vbOffset = expandedOffset;
+			} else {
+				vbOffset = (uint32_t)pushVertex_->Push(result.drawBuffer, numDecodedVerts_ * sizeof(TransformedVertex), 4, &vbuf);
+			}
 			u32 ibOffset = (uint32_t)pushIndex_->Push(inds, sizeof(short) * result.drawNumTrans, 4, &ibuf);
 			renderManager->DrawIndexed(descSetIndex, ARRAY_SIZE(dynamicUBOOffsets), dynamicUBOOffsets, vbuf, vbOffset, ibuf, ibOffset, result.drawNumTrans, 1);
 		} else if (result.action == SW_CLEAR) {

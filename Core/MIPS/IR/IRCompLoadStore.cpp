@@ -140,6 +140,9 @@ namespace MIPSComp {
 		case 25: break;
 		case 27: break;
 		case 30: break;
+		// Other hints the interpreter ignores too (WipEout Pure uses these about 200 times per frame.)
+		case 22: break;
+		case 31: break;
 		default:
 			// Fall back to the interpreter.
 			DISABLE;

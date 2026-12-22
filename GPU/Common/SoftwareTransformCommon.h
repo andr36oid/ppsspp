@@ -84,6 +84,8 @@ protected:
 	static bool ExpandPoints(int vertexCount, int &numDecodedVerts, int vertsSize, u16 *&inds, int indsSize, const TransformedVertex *transformed, TransformedVertex *transformedExpanded, int &numTrans, bool throughmode) ;
 
 	const SoftwareTransformParams &params_;
+	// andr36oid: set if Transform() left the vertices of 2D rectangles for ExpandRectangles() to read directly.
+	const DecVtxFormat *rectFormat_ = nullptr;
 	Lin::Matrix4x4 projMatrix_;
 };
 

@@ -4,6 +4,10 @@
 #include <cstring>
 #include <vector>
 
+#if defined(__ARM_FEATURE_CRC32)
+#include <arm_acle.h>
+#endif
+
 #include "ext/xxhash.h"
 #include "Common/CommonFuncs.h"
 #include "Common/Log.h"
@@ -12,7 +16,34 @@
 // Seems to be ubiquitous on ARM64 though.
 template<class K>
 inline uint32_t HashKey(const K &k) {
+#if defined(__ARM_FEATURE_CRC32)
+	// These keys are small and looked up several times per draw call. Only the position in the table depends on this.
+	const uint8_t *p = (const uint8_t *)&k;
+	size_t size = sizeof(k);
+	uint32_t hash = 0;
+	for (; size >= 8; size -= 8, p += 8) {
+		uint64_t v;
+		memcpy(&v, p, 8);
+		hash = __crc32cd(hash, v);
+	}
+	if (size & 4) {
+		uint32_t v;
+		memcpy(&v, p, 4);
+		hash = __crc32cw(hash, v);
+		p += 4;
+	}
+	if (size & 2) {
+		uint16_t v;
+		memcpy(&v, p, 2);
+		hash = __crc32ch(hash, v);
+		p += 2;
+	}
+	if (size & 1)
+		hash = __crc32cb(hash, *p);
+	return hash;
+#else
 	return XXH3_64bits(&k, sizeof(k)) & 0xFFFFFFFF;
+#endif
 }
 template<class K>
 inline bool KeyEquals(const K &a, const K &b) {

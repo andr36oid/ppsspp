@@ -36,6 +36,16 @@ struct CommandInfo {
 
 static CommandInfo cmdInfo_[256];
 
+// andr36oid: what FastRunLoop has to do for a command even if its value didn't change.
+enum : u8 {
+	CMDKIND_STATE = 0,    // nothing
+	CMDKIND_EXECUTE = 1,  // call the handler
+	CMDKIND_CALL = 2,     // these are handled in the loop itself
+	CMDKIND_RET = 3,
+	CMDKIND_VADDR = 4,
+};
+static u8 cmdKind_[256];
+
 const CommonCommandTableEntry commonCommandTable[] = {
 	// From Common. No flushing but definitely need execute.
 	{ GE_CMD_OFFSETADDR, FLAG_EXECUTE, 0, &GPUCommon::Execute_OffsetAddr },
@@ -378,6 +388,12 @@ GPUCommonHW::GPUCommonHW(GraphicsContext *gfxCtx, Draw::DrawContext *draw) : GPU
 			Crash();
 		}
 	}
+	for (int i = 0; i < 256; i++) {
+		cmdKind_[i] = (cmdInfo_[i].flags & FLAG_EXECUTE) ? CMDKIND_EXECUTE : CMDKIND_STATE;
+	}
+	cmdKind_[GE_CMD_CALL] = CMDKIND_CALL;
+	cmdKind_[GE_CMD_RET] = CMDKIND_RET;
+	cmdKind_[GE_CMD_VADDR] = CMDKIND_VADDR;
 	// Find commands missing from the table.
 	for (int i = 0; i < 0xEF; i++) {
 		if (dupeCheck.find((u8)i) == dupeCheck.end()) {
@@ -852,36 +868,87 @@ void GPUCommonHW::FastRunLoop(DisplayList &list) {
 
 	const CommandInfo *cmdInfo = cmdInfo_;
 	int dc = downcount;
-	for (; dc > 0; --dc) {
-		// We know that display list PCs have the upper nibble == 0 - no need to mask the pointer
-		const u32 op = *(const u32_le *)(Memory::base + list.pc);
+	// andr36oid: most commands set a value that is already there, so the loop keeps the PC and the count in registers
+	// and only writes them back before something that can look at them (a handler or a flush). CALL, RET and VADDR are
+	// done here with the same effects as their handlers.
+	const u8 *const memBase = Memory::base;
+	u32 *const cmdmem = gstate.cmdmem;
+	u32 pc = list.pc;
+	while (dc > 0) {
+		const u32 op = *(const u32_le *)(memBase + pc);
 		const u32 cmd = op >> 24;
-		const CommandInfo &info = cmdInfo[cmd];
-		const u32 diff = op ^ gstate.cmdmem[cmd];
-		if (diff == 0) {
-			if (info.flags & FLAG_EXECUTE) {
-				downcount = dc;
-				(this->*info.func)(op, diff);
-				dc = downcount;
-			}
-		} else {
-			uint64_t flags = info.flags;
-			if (flags & FLAG_FLUSHBEFOREONCHANGE) {
-				drawEngineCommon_->Flush();
-			}
-			gstate.cmdmem[cmd] = op;
-			if (flags & (FLAG_EXECUTE | FLAG_EXECUTEONCHANGE)) {
-				downcount = dc;
-				(this->*info.func)(op, diff);
-				dc = downcount;
+		const u32 diff = op ^ cmdmem[cmd];
+		const u32 kind = cmdKind_[cmd];
+		if ((diff | kind) == 0) {
+			pc += 4;
+			dc--;
+			continue;
+		}
+
+		if (kind >= CMDKIND_CALL) {
+			cmdmem[cmd] = op;
+			u32 newPC;
+			if (kind == CMDKIND_RET) {
+				if (list.stackptr == 0)
+					goto handler;
+				const auto &stackEntry = list.stack[--list.stackptr];
+				gstate_c.offsetAddr = stackEntry.offsetAddr;
+				newPC = stackEntry.pc & 0x0FFFFFFF;
 			} else {
-				uint64_t dirty = flags >> 8;
-				if (dirty)
-					gstate_c.Dirty(dirty);
+				const u32 target = ((((gstate.base & 0x000F0000) << 8) | (op & 0x00FFFFFF)) + gstate_c.offsetAddr) & 0x0FFFFFFF;
+				if (kind == CMDKIND_VADDR) {
+					gstate_c.vertexAddr = target;
+					pc += 4;
+					dc--;
+					continue;
+				}
+				newPC = ((((gstate.base & 0x000F0000) << 8) | (op & 0x00FFFFFC)) + gstate_c.offsetAddr) & 0x0FFFFFFF;
+				// Bone matrix calls and errors go through the handler.
+				if (!Memory::IsValidAddress(newPC) || list.stackptr == ARRAY_SIZE(list.stack) || (Memory::ReadUnchecked_U32(newPC) >> 24) == GE_CMD_BONEMATRIXDATA)
+					goto handler;
+				// Lists are often long rows of BASE, CALL: get the next one on its way while running this one.
+				const u32 *next = (const u32 *)(memBase + pc + 4);
+				if ((pc & 0xFFF) < 0xFF8 && (next[0] >> 24) == GE_CMD_BASE && (next[1] >> 24) == GE_CMD_CALL)
+					__builtin_prefetch(memBase + ((((next[0] & 0x000F0000) << 8 | (next[1] & 0x00FFFFFC)) + gstate_c.offsetAddr) & 0x0FFFFFFF));
+				auto &stackEntry = list.stack[list.stackptr++];
+				stackEntry.pc = pc + 4;
+				stackEntry.offsetAddr = gstate_c.offsetAddr;
+			}
+			// Same as UpdatePC().
+			cyclesExecuted += 2 * ((pc - cycleLastPC) / 4);
+			cycleLastPC = newPC - 4;
+			dc = list.stall == 0 ? 0x0FFFFFFF : (list.stall - (newPC - 4)) / 4;
+			pc = newPC;
+			dc--;
+			continue;
+		}
+
+		{
+			const u32 flags = (u32)cmdInfo[cmd].flags;
+			if (diff != 0) {
+				if ((flags & FLAG_FLUSHBEFOREONCHANGE) && drawEngineCommon_->GetNumDrawCalls() != 0) {
+					list.pc = pc;
+					drawEngineCommon_->Flush();
+				}
+				cmdmem[cmd] = op;
+				if (!(flags & (FLAG_EXECUTE | FLAG_EXECUTEONCHANGE))) {
+					const uint64_t dirty = cmdInfo[cmd].flags >> 8;
+					if (dirty)
+						gstate_c.Dirty(dirty);
+					pc += 4;
+					dc--;
+					continue;
+				}
 			}
 		}
-		list.pc += 4;
+	handler:
+		list.pc = pc;
+		downcount = dc;
+		(this->*cmdInfo[cmd].func)(op, diff);
+		dc = downcount - 1;
+		pc = list.pc + 4;
 	}
+	list.pc = pc;
 	downcount = 0;
 }
 
@@ -1509,6 +1576,23 @@ void GPUCommonHW::Execute_LoadClut(u32 op, u32 diff) {
 }
 
 
+// andr36oid: the number of consecutive matrix data commands (up to max), and whether they change the matrix.
+static inline int CountMatrixData(const u32_le *src, const u32 *dst, int max, u32 cmd, bool *changed) {
+	u32 diff = 0;
+	int i = 0;
+	for (; i < max && (src[i] >> 24) == cmd; i++) {
+		diff |= (src[i] << 8) ^ dst[i];
+	}
+	*changed = diff != 0;
+	return i;
+}
+
+static inline void CopyMatrixData(u32 *dst, const u32_le *src, int count) {
+	for (int i = 0; i < count; i++) {
+		dst[i] = src[i] << 8;
+	}
+}
+
 void GPUCommonHW::Execute_WorldMtxNum(u32 op, u32 diff) {
 	if (!currentList) {
 		gstate.worldmtxnum = (GE_CMD_WORLDMATRIXNUMBER << 24) | (op & 0xF);
@@ -1529,16 +1613,12 @@ void GPUCommonHW::Execute_WorldMtxNum(u32 op, u32 diff) {
 	}
 
 	if (fastLoad) {
-		while ((src[i] >> 24) == GE_CMD_WORLDMATRIXDATA) {
-			const u32 newVal = src[i] << 8;
-			if (dst[i] != newVal) {
-				Flush();
-				dst[i] = newVal;
-				gstate_c.Dirty(DIRTY_WORLDMATRIX);
-			}
-			if (++i >= end) {
-				break;
-			}
+		bool changed;
+		i = CountMatrixData(src, dst, end, GE_CMD_WORLDMATRIXDATA, &changed);
+		if (changed) {
+			Flush();
+			CopyMatrixData(dst, src, i);
+			gstate_c.Dirty(DIRTY_WORLDMATRIX);
 		}
 	}
 
@@ -1582,16 +1662,12 @@ void GPUCommonHW::Execute_ViewMtxNum(u32 op, u32 diff) {
 	}
 
 	if (fastLoad) {
-		while ((src[i] >> 24) == GE_CMD_VIEWMATRIXDATA) {
-			const u32 newVal = src[i] << 8;
-			if (dst[i] != newVal) {
-				Flush();
-				dst[i] = newVal;
-				gstate_c.Dirty(DIRTY_VIEWMATRIX | DIRTY_CULL_PLANES);
-			}
-			if (++i >= end) {
-				break;
-			}
+		bool changed;
+		i = CountMatrixData(src, dst, end, GE_CMD_VIEWMATRIXDATA, &changed);
+		if (changed) {
+			Flush();
+			CopyMatrixData(dst, src, i);
+			gstate_c.Dirty(DIRTY_VIEWMATRIX | DIRTY_CULL_PLANES);
 		}
 	}
 

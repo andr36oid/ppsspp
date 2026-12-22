@@ -20,6 +20,7 @@
 
 #include "Common/CPUDetect.h"
 #include "Common/Math/math_util.h"
+#include "Common/Math/SIMDHeaders.h"
 #include "Common/GPU/OpenGL/GLFeatures.h"
 #include "Core/Config.h"
 #include "Core/System.h"
@@ -181,7 +182,32 @@ void SoftwareTransform::Transform(int prim, u32 vertType, const DecVtxFormat &de
 		const u32 materialAmbientRGBA = gstate.getMaterialAmbientRGBA();
 		const bool hasColor = reader.hasColor0();
 		const bool hasUV = reader.hasUV();
-		for (int index = 0; index < numDecodedVerts; index++) {
+		int index = 0;
+#if PPSSPP_ARCH(ARM64_NEON)
+		if (prim == GE_PRIM_RECTANGLES && numDecodedVerts > 2 && !gstate.isModeClear() && !g_Config.bSmart2DTexFiltering && hasColor && hasUV && decVtxFormat.c0fmt == DEC_U8_4) {
+			// Nothing below looks at these, and going through another buffer is slow: some 2D effects draw over a
+			// thousand rectangles.
+			rectFormat_ = &decVtxFormat;
+			return;
+		}
+		if (hasColor && hasUV && decVtxFormat.c0fmt == DEC_U8_4) {
+			// Same as below, for the usual vertices.
+			const u8 *src = decoded;
+			const int stride = decVtxFormat.stride, posoff = decVtxFormat.posoff, uvoff = decVtxFormat.uvoff, c0off = decVtxFormat.c0off;
+			const float uvScale[2] = { uscale, vscale };
+			const float32x2_t scale = vld1_f32(uvScale);
+			for (; index < numDecodedVerts; index++, src += stride) {
+				TransformedVertex &vert = transformed[index];
+				const float *pos = (const float *)(src + posoff);
+				const float32x2_t zw = vmul_n_f32(vcvt_f32_s32(vcvt_s32_f32(vld1_dup_f32(pos + 2))), 1.0f / 65535.0f);
+				vst1q_f32(vert.pos, vcombine_f32(vld1_f32(pos), vset_lane_f32(1.0f, zw, 1)));
+				vst1_f32(vert.uv, vmul_f32(vld1_f32((const float *)(src + uvoff)), scale));
+				vert.uv_w = 1.0f;
+				memcpy(&vert.color0_32, src + c0off, 4);
+			}
+		}
+#endif
+		for (; index < numDecodedVerts; index++) {
 			// Do not touch the coordinates or the colors. No lighting.
 			reader.Goto(index);
 			// TODO: Write to a flexible buffer, we don't always need all four components.
@@ -612,6 +638,76 @@ bool SoftwareTransform::ExpandRectangles(int vertexCount, int &numDecodedVerts, 
 	}
 
 	bool pixelMapped = g_Config.bSmart2DTexFiltering && !gstate_c.textureIsVideo;
+
+#if PPSSPP_ARCH(ARM64_NEON)
+	if (rectFormat_ || (throughmode && !pixelMapped)) {
+		// Same as below, without going through memory for every field: some 2D effects draw over a thousand rectangles.
+		const float uvScale[2] = { uscale, vscale };
+		const float32x2_t scale = vld1_f32(uvScale);
+		static const u16 rectInds[6] = { 0, 1, 2, 3, 0, 2 };
+		const uint16x4_t inds03 = vld1_u16(rectInds);
+		for (int i = 0; i < vertexCount; i += 2) {
+			float32x4_t tlPos, brPos;
+			float32x4_t brUV;  // and uv_w, fog
+			float32x2_t tlST;
+			uint32x2_t colors;  // and color1
+			if (rectFormat_) {
+				// Like the loop in Transform().
+				const u8 *tl = params_.decoded + indsIn[i + 0] * rectFormat_->stride;
+				const u8 *br = params_.decoded + indsIn[i + 1] * rectFormat_->stride;
+				const float *brXYZ = (const float *)(br + rectFormat_->posoff);
+				const float32x2_t brZ = vmul_n_f32(vcvt_f32_s32(vcvt_s32_f32(vld1_dup_f32(brXYZ + 2))), 1.0f / 65535.0f);
+				tlPos = vcombine_f32(vld1_f32((const float *)(tl + rectFormat_->posoff)), vdup_n_f32(0.0f));
+				brPos = vcombine_f32(vld1_f32(brXYZ), vset_lane_f32(1.0f, brZ, 1));
+				brUV = vcombine_f32(vld1_f32((const float *)(br + rectFormat_->uvoff)), vset_lane_f32(1.0f, vdup_n_f32(0.0f), 0));
+				tlST = vld1_f32((const float *)(tl + rectFormat_->uvoff));
+				colors = vld1_lane_u32((const u32 *)(br + rectFormat_->c0off), vdup_n_u32(0), 0);
+			} else {
+				const TransformedVertex &tl = transformed[indsIn[i + 0]];
+				const TransformedVertex &br = transformed[indsIn[i + 1]];
+				tlPos = vld1q_f32(tl.pos);
+				brPos = vld1q_f32(br.pos);
+				brUV = vld1q_f32(br.uv);
+				tlST = vld1_f32(tl.uv);
+				colors = vld1_u32(&br.color0_32);
+			}
+			tlST = vmul_f32(tlST, scale);
+			const float32x2_t brST = vmul_f32(vget_low_f32(brUV), scale);
+
+			// See RotateUVThrough.
+			const uint32x2_t less = vclt_f32(vget_low_f32(tlPos), vget_low_f32(brPos));
+			const uint32x2_t greater = vcgt_f32(vget_low_f32(tlPos), vget_low_f32(brPos));
+			const uint32x2_t rotate1 = vand_u32(less, vrev64_u32(greater));
+			const uint32x2_t rotate = vorr_u32(rotate1, vrev64_u32(rotate1));
+			const float32x2_t trST = vcopy_lane_f32(brST, 1, tlST, 1), blST = vcopy_lane_f32(tlST, 1, brST, 1);
+
+			vst1q_f32(trans[0].pos, brPos);
+			vst1q_f32(trans[0].uv, vcombine_f32(brST, vget_high_f32(brUV)));
+			vst1_u32(&trans[0].color0_32, colors);
+			vst1q_f32(trans[1].pos, vcopyq_laneq_f32(brPos, 1, tlPos, 1));
+			vst1q_f32(trans[1].uv, vcombine_f32(vbsl_f32(rotate, blST, trST), vget_high_f32(brUV)));
+			vst1_u32(&trans[1].color0_32, colors);
+			vst1q_f32(trans[2].pos, vcombine_f32(vget_low_f32(tlPos), vget_high_f32(brPos)));
+			vst1q_f32(trans[2].uv, vcombine_f32(tlST, vget_high_f32(brUV)));
+			vst1_u32(&trans[2].color0_32, colors);
+			vst1q_f32(trans[3].pos, vcopyq_laneq_f32(brPos, 0, tlPos, 0));
+			vst1q_f32(trans[3].uv, vcombine_f32(vbsl_f32(rotate, trST, blST), vget_high_f32(brUV)));
+			vst1_u32(&trans[3].color0_32, colors);
+
+			const uint16x4_t base = vdup_n_u16((u16)(i * 2));
+			vst1_u16(indsOut, vadd_u16(inds03, base));
+			indsOut[4] = i * 2 + 0;
+			indsOut[5] = i * 2 + 2;
+
+			trans += 4;
+			indsOut += 6;
+			numTrans += 6;
+		}
+		inds = newInds;
+		*pixelMappedExactly = false;
+		return true;
+	}
+#endif
 
 	for (int i = 0; i < vertexCount; i += 2) {
 		const TransformedVertex &transVtxTL = transformed[indsIn[i + 0]];

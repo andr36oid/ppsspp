@@ -1327,6 +1327,12 @@ void VertexDecoder::SetVertexType(u32 fmt, const VertexDecoderOptions &options, 
 		jitted_ = &VtxDec_Tu16_C8888_Pfloat;
 		return;
 	}
+#if PPSSPP_ARCH(ARM64)
+	if (JittedVertexDecoder handwritten = GetHandwrittenDecoderArm64(fmt_, !options.expand8BitNormalsToFloat, g_DoubleTextureCoordinates)) {
+		jitted_ = handwritten;
+		return;
+	}
+#endif
 #endif
 
 	// Attempt to JIT as well. But only do that if the main CPU JIT is enabled, in order to aid

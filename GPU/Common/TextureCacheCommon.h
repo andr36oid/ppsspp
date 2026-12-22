@@ -359,6 +359,20 @@ public:
 	void ApplyTexture(bool doBind = true);
 	bool SetOffsetTexture(u32 yOffset);
 	void Invalidate(u32 addr, int size, GPUInvalidationType type);
+	// andr36oid: false: no cached texture has ever had data in this range (see textureMemory_).
+	bool MayOverlapTextures(u32 addr, u32 size) const {
+		const u32 first = addr >> TEXMEM_SHIFT, last = (addr + size - 1) >> TEXMEM_SHIFT;
+		for (u32 word = first >> 5; word <= last >> 5; word++) {
+			u32 mask = 0xFFFFFFFF;
+			if (word == first >> 5)
+				mask &= 0xFFFFFFFF << (first & 31);
+			if (word == last >> 5)
+				mask &= 0xFFFFFFFF >> (31 - (last & 31));
+			if (textureMemory_[word & (TEXMEM_WORDS - 1)] & mask)
+				return true;
+		}
+		return false;
+	}
 	void InvalidateAll(GPUInvalidationType type);
 	void ClearNextFrame();
 
@@ -535,6 +549,23 @@ protected:
 	// Recomputed once per frame. Depends FPS and soon also config.
 	double replacementFrameBudgetSeconds_ = 0.5 / 60.0;
 
+	// andr36oid: one bit per 256 bytes of address space (wrapping at 128 MB) that any texture in cache_ has or had
+	// data on, as far as Invalidate() is concerned. Bits are only cleared together with the whole cache, so where none
+	// is set, no entry can overlap.
+	void MarkTextureMemory(const TexCacheEntry *entry);
+	enum { TEXMEM_SHIFT = 8, TEXMEM_WORDS = (0x08000000 >> TEXMEM_SHIFT) / 32 };
+	u32 textureMemory_[TEXMEM_WORDS]{};
+
+	// andr36oid: direct-mapped shortcut to entries of cache_, to avoid the tree walk for every texture change.
+	struct QuickTexEntry {
+		u64 key;
+		TexCacheEntry *entry;
+	};
+	static inline u32 QuickTexSlot(u64 key) {
+		return (((u32)(key >> 32) ^ (u32)key) * 0x9E3779B1U) >> 22;
+	}
+	QuickTexEntry quickTex_[1024]{};
+
 	TexCache cache_;
 	u32 cacheSizeEstimate_ = 0;
 
@@ -552,6 +583,7 @@ protected:
 	RasterChannel nextFramebufferTextureChannel_ = RASTER_COLOR;
 
 	u32 clutHash_ = 0;
+	u32 HashCurrentClut(u32 bytes) const;
 
 	// Raw is where we keep the original bytes.  Converted is where we swap colors if necessary.
 	u32 *clutBufRaw_;
@@ -562,6 +594,8 @@ protected:
 	// DavPSP: bumped by InvalidateAll; a texture hashed under an older value must be rehashed.
 	u32 hashGeneration_ = 0;
 	u32 clutTotalBytes_ = 0;
+	// Hash of the clutTotalBytes_ bytes the last LoadClut copied, 0 if it wasn't computed.
+	u32 clutLoadHash_ = 0;
 	u32 clutMaxBytes_ = 0;
 	u32 clutRenderAddress_ = 0xFFFFFFFF;
 	u32 clutRenderOffset_;
